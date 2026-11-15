@@ -76,6 +76,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvDriverSimplify.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
@@ -2610,6 +2611,10 @@ bool g_mesh_layer_windows = false;
 // it builds without it (DsReadWriteVariants, ErrorUnknown).
 bool g_amd_shader_info = std::getenv("KYTY_TEST_AMD_SHADER_INFO") != nullptr;
 
+// The texts cases require of (or forbid in) their SPIR-V describe the two-lane translation of
+// a wave64 program; the lane-local run (--lane-local-only) compares results only.
+bool g_check_spirv_text = true;
+
 void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
   std::vector<u32> result_types(spirv[3]);
   for (size_t offset = 5; offset < spirv.size();) {
@@ -2627,7 +2632,8 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
     }
     offset += words.size();
   }
-  if (test.required_spirv.empty() && test.forbidden_spirv.empty()) {
+  if (!g_check_spirv_text ||
+      (test.required_spirv.empty() && test.forbidden_spirv.empty())) {
     return;
   }
 
@@ -81345,9 +81351,21 @@ int main(int argc, char **argv) {
   // Every test shader goes through the driver simplification, however small, so
   // the GPU results below cover it.
   ShaderRecompiler::Spirv::SetDriverSimplifyMinWords(0);
+  // The cases check the shape of the two-lane translation of wave64 programs (the texts and
+  // counts they require); --lane-local-only runs their results through the lane-local one.
+  ShaderRecompiler::Frontend::SetLaneLocalTranslation(false);
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckProgramStaticKeys();
+  if (argc == 2 && std::strcmp(argv[1], "--lane-local-only") == 0) {
+    ShaderRecompiler::Frontend::SetLaneLocalTranslation(true);
+    g_check_spirv_text = false;
+    VulkanHarness vulkan;
+    for (const auto &test : MakeCases()) {
+      RunCase(&vulkan, test);
+    }
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--mul-hi24-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorMulHi24(32));
