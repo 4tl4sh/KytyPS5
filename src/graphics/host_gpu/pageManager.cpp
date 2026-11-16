@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -56,7 +57,7 @@ constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 	}
 	Log::WriteToConsoleAndLog(message);
 	std::fflush(nullptr);
-	std::_Exit(322);
+	Common::FatalExit(322);
 }
 
 class SpinGuard final {
