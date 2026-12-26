@@ -113,6 +113,15 @@ struct Decision {
 	return samples.back().copy_ns;
 }
 
+// Whether the readback of a guest store takes only the tracker pages of the store. That pays when
+// the host reads the buffer's memory (in place, or on the storing thread). Memory it cannot read
+// (no mappable device memory left: without Resizable BAR nearly every buffer) needs a GPU copy and
+// a wait for each store, so there the store keeps the wide window, which the guest's next stores
+// find read back already. A choice made for narrow readbacks holds for every buffer.
+[[nodiscard]] constexpr bool NarrowStore(bool narrow, bool chosen, bool host_readable) {
+	return narrow && (chosen || host_readable);
+}
+
 // Whether a guest thread waiting for a readback copies the bytes from the mapping itself. It
 // waits for them anyway, and the GPU thread is spared the read, but the copy runs at whatever
 // speed reads of the mapping have on the guest thread's core while other guest threads read and

@@ -334,10 +334,22 @@ void TestGuestCopyRule() {
 
 } // namespace
 
+void TestNarrowStore() {
+  using Libs::Graphics::InPlaceReadbacks::NarrowStore;
+  // Narrow by default only where the host reads the buffer's memory; a choice
+  // holds for every buffer, and off stays off.
+  Check(NarrowStore(true, false, true), "host-readable buffer kept wide");
+  Check(!NarrowStore(true, false, false), "unreadable buffer read narrow");
+  Check(NarrowStore(true, true, false), "the narrow choice was dropped");
+  Check(!NarrowStore(false, true, true) && !NarrowStore(false, false, true),
+        "narrow readbacks stayed on");
+}
+
 int main() {
   TestModes();
   TestAuto();
   TestCombine();
+  TestNarrowStore();
   TestCopyNs();
   TestGuestCopyRule();
   std::printf("InPlaceReadbacksTests: all passed\n");

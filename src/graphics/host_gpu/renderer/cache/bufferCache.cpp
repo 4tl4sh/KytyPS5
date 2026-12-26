@@ -904,10 +904,12 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 			                            ? request.vaddr + 1u
 			                            : request.vaddr + request.size;
 			const bool narrow =
-			    NarrowReadbacks() && ((request.kind == GuestReadback::Kind::Write &&
-			                           request.reason == Common::GpuTiming::SyncReason::CpuWrite) ||
-			                          (request.kind == GuestReadback::Kind::Read &&
-			                           request.reason == Common::GpuTiming::SyncReason::WalkRead));
+			    (request.kind == GuestReadback::Kind::Write &&
+			     request.reason == Common::GpuTiming::SyncReason::CpuWrite &&
+			     InPlaceReadbacks::NarrowStore(NarrowReadbacks(), Config::NarrowReadbacksChosen(),
+			                                   buffer.IsHostReadable())) ||
+			    (request.kind == GuestReadback::Kind::Read &&
+			     request.reason == Common::GpuTiming::SyncReason::WalkRead && NarrowReadbacks());
 			if (narrow) {
 				const auto start = std::max(Common::AlignDown(request.vaddr, TRACKER_PAGE_SIZE),
 				                            buffer.CpuAddress());
