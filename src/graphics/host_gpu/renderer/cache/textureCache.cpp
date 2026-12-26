@@ -3486,6 +3486,9 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		copy.imageSubresource.baseArrayLayer = static_cast<uint32_t>(offset / stride);
 	}
 	image.Upload(copies, texels.buffer, texels.offset, texels.size);
+	// The caller writes the memory too, as any recorded buffer write (PrepareGpuBufferWrite).
+	ForgetWrittenBack(address, size, false);
+	m_expanded_htiles.Forget(address, size);
 	return true;
 }
 

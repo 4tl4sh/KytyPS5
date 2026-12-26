@@ -1864,13 +1864,21 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		     src_vaddr, dst_vaddr, size, static_cast<int>(src_gds), static_cast<int>(dst_gds));
 	}
 	// A copy into whole levels of a GPU-written image lands on its GPU contents, not stale guest
-	// bytes, while no buffer holds the range.
-	if (src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
-	    m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size)) {
-		return;
-	}
+	// bytes, while no buffer holds the range. It goes to the memory all the same: the image may
+	// be left over from an earlier use of the memory, and the reader of the copy is then a guest
+	// thread or a buffer binding, which never look at the image.
+	const bool in_image = src_memory && dst_memory && !IsRegionRegistered(dst_vaddr, size) &&
+	                      m_texture_cache.CopyToImage(dst_vaddr, src_vaddr, size);
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+		if (in_image) {
+			// Only buffers created later take the guest bytes; the image holds the copy.
+			InvalidateMemory(dst_vaddr, size, false);
+			const Common::GuestStoreScope store_path(Common::GuestStorePath::CpHostCopy, src_vaddr);
+			LibKernel::Memory::WriteBacking(dst_vaddr, reinterpret_cast<const void*>(src_vaddr),
+			                                size);
+			return;
+		}
 		// As FillBuffer: invalidate the destination instead of faulting on each of its pages.
 		(void)m_scheduler.Context().InvalidateMemory(dst_vaddr, size);
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
@@ -1880,12 +1888,12 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		return;
 	}
 
-	if (dst_memory) {
+	if (dst_memory && !in_image) {
 		m_texture_cache.PrepareGpuBufferWrite(dst_vaddr, size,
 		                                      TextureCache::BufferWriteExtent::Exact);
 	}
 	auto& command = m_scheduler.Current();
-	if (dst_memory) {
+	if (dst_memory && !in_image) {
 		m_texture_cache.InvalidateMemoryFromGPU(dst_vaddr, size);
 	}
 	const auto src_id      = src_memory ? FindBuffer(src_vaddr, size) : BufferId {};

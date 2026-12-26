@@ -31211,6 +31211,16 @@ public:
         LibKernel::Memory::InstallGpuResources(&resources);
         buffer_cache.CopyBuffer(atlas_address + slice_size, source_address,
                                 0x1000, false, false);
+        // The memory holds the copy at once: the image may be left over from an
+        // earlier use of it, and a guest thread reads the memory only.
+        std::vector<uint32_t> copied_words(tail_words);
+        Require(name, "mip-tail copy in guest memory",
+                LibKernel::Memory::TryReadBacking(
+                    atlas_address + slice_size, copied_words.data(), 0x1000) &&
+                    std::equal(copied_words.begin(), copied_words.end(),
+                               source_words) &&
+                    texture_cache.GetImage(atlas.image_id).SafeToDownload(),
+                "a CP copy into a GPU-written image never reached its memory");
         // A stencil plane has no native image, so a copy into all of it stays
         // on the CPU.
         auto depth =
@@ -31246,7 +31256,7 @@ public:
           const bool texel = words[word] == gpu_value;
           const auto copied = words[slice_words + word];
           tail &= (texel || words[word] == guest_value) &&
-                  copied == (texel ? source_words[word] : guest_value);
+                  copied == source_words[word];
           texel_words += texel;
         }
         for (uint64_t word = tail_words; word < slice_words; ++word) {
@@ -31290,6 +31300,63 @@ public:
                                words.begin() + slice_words + 0x800,
                                source_words),
                 "a copy the image cannot take whole skipped guest memory");
+
+        // The same copy from bytes only the GPU holds: the guest reads them
+        // back from memory, and the image holds them beside its other levels.
+        constexpr uint64_t reused_address = base + 0xe60000;
+        constexpr uint64_t gpu_source_address = base + 0xe84000;
+        constexpr uint32_t message_value = 0x00000009u;
+        std::fill_n(reinterpret_cast<uint32_t *>(reused_address),
+                    2 * slice_words, guest_value);
+        value.dwords[0] = static_cast<uint32_t>(reused_address >> 8u);
+        auto reused =
+            RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        (void)texture_cache.FindTexture(reused.image_id, reused.desc);
+        auto &reused_native = texture_cache.GetImage(reused.image_id);
+        reused_native.Transit(vk::ImageLayout::eTransferDstOptimal,
+                              vk::AccessFlagBits2::eTransferWrite, {},
+                              scheduler.Current().Handle());
+        scheduler.Current().Handle().clearColorImage(
+            reused_native.backing.image, vk::ImageLayout::eTransferDstOptimal,
+            &atlas_clear, 1, &atlas_range);
+        texture_cache.MarkGpuWritten(reused.image_id);
+        LibKernel::Memory::InstallGpuResources(&resources);
+        {
+          const auto [messages, messages_offset] = buffer_cache.ObtainBuffer(
+              gpu_source_address, 0x1000, true, false);
+          messages->Fill(messages_offset, 0x1000, message_value);
+        }
+        buffer_cache.CopyBuffer(reused_address, gpu_source_address, 0x1000,
+                                false, false);
+        Require(name, "GPU-written copy into a left-over image",
+                texture_cache.GetImage(reused.image_id).SafeToDownload(),
+                "a copy the image took left it behind its memory");
+        buffer_cache.ReadMemory(reused_address, 0x1000);
+        LibKernel::Memory::InstallGpuResources(nullptr);
+        Require(name, "GPU-written copy read by the guest",
+                LibKernel::Memory::TryReadBacking(
+                    reused_address, copied_words.data(), 0x1000) &&
+                    std::all_of(
+                        copied_words.begin(), copied_words.end(),
+                        [](uint32_t word) { return word == message_value; }),
+                "the guest read the bytes the memory held before a GPU copy");
+        Require(
+            name, "left-over image download",
+            TextureCacheTestAccess::TryDownload(texture_cache, reused.image_id),
+            "the left-over image could not publish its native contents");
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        bool kept = LibKernel::Memory::TryReadBacking(
+            reused_address, words.data(), 2 * slice_size);
+        for (uint64_t word = tail_words; word < slice_words; ++word) {
+          kept &= words[word] == gpu_value &&
+                  words[slice_words + word] == gpu_value;
+        }
+        for (uint64_t word = 0; word < tail_words; ++word) {
+          kept &= words[word] == message_value;
+        }
+        Require(name, "left-over image contents", kept,
+                "a GPU-written copy lost the image's other levels");
       }
 
       const auto set_image_bindings =

@@ -149,7 +149,7 @@ public:
 	                           BufferWriteExtent extent = BufferWriteExtent::Conservative);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
-	// returns false for any other copy.
+	// returns false for any other copy. The memory still lacks the bytes: the caller copies them.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 
