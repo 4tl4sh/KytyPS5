@@ -5966,6 +5966,38 @@ public:
                 ordered_finished.load(),
             "idle fence did not drain prior PM4 work");
 
+    // A buffer the guest hands back (AvPlayer) is written again once the work
+    // submitted before was processed: a suspended submission holds it, work
+    // another queue got later does not.
+    label = 0;
+    suffix = 0;
+    gpu.Submit(commands);
+    const auto handed_back = gpu.SubmittedWork();
+    uint32_t later_value = 0;
+    std::array<uint32_t, 5> later_commands{};
+    write_packet(later_commands.data(), &later_value, 33);
+    gpu.SubmitCompute(0x20, later_commands);
+    const std::atomic_bool stop_waiting{true};
+    const std::atomic_bool keep_waiting{false};
+    const bool cancelled = !gpu.WaitForWork(handed_back, stop_waiting);
+    std::atomic<bool> work_done{false};
+    uint32_t suffix_when_done = 0;
+    std::jthread buffer_owner([&] {
+      if (gpu.WaitForWork(handed_back, keep_waiting))
+        suffix_when_done = suffix;
+      work_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const bool held = !work_done.load();
+    gpu.SendCommandSync([&] { label = 1; });
+    buffer_owner.join();
+    const bool later_done = gpu.WaitForWork(gpu.SubmittedWork(), keep_waiting);
+    Require("GpuCommandLane", "submitted work marker",
+            cancelled && held && suffix_when_done == 22 && later_done &&
+                later_value == 33,
+            "a wait for submitted work ignored a suspended submission, its "
+            "cancellation, or completed work");
+
     auto &resources = context;
     constexpr uint64_t empty_unmap_base = 0x0000000200400000ull;
     constexpr uint64_t empty_unmap_size = 0x4000;
