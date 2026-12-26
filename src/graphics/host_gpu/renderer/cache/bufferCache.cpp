@@ -2040,21 +2040,39 @@ void BufferCache::UploadConsumedUnbuffered(Buffer& buffer) {
 
 bool BufferCache::ConsumeCpuModified(uint64_t vaddr, uint64_t size) {
 	// Taking the CPU-modified state of the range also takes it from the buffers that hold the
-	// range, so their parts are synchronized first: the guest's stores reach those buffers
-	// instead of being dropped with the state. Pages no buffer holds are remembered: a buffer
-	// created over them later takes their guest bytes, which their state no longer reports.
-	bool modified = false;
-	ForEachBufferPart(vaddr, vaddr + size, [&](BufferId id, uint64_t first, uint64_t last) {
-		modified |= UploadCpuModified(m_slot_buffers[id], first, last - first, false);
-	});
+	// range, so every page taken goes to its buffer: the guest's stores reach it instead of being
+	// dropped with the state. Pages no buffer holds are remembered: a buffer created over them
+	// later takes their guest bytes, which their state no longer reports.
+	// The state is taken once. Other threads store meanwhile (the range can lie in memory the
+	// guest reuses, named by an old descriptor), and a page taken in a second pass, after the
+	// buffers were synchronized, would leave its buffer without the store and nothing to report
+	// it.
+	std::vector<GuestRange> taken;
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, false,
-	    [&](uint64_t address, uint64_t bytes) noexcept {
-		    modified = true;
-		    m_consumed_unbuffered.Add(address, bytes);
-	    },
+	    [&](uint64_t address, uint64_t bytes) noexcept { taken.push_back({address, bytes}); },
 	    []() noexcept {});
-	return modified;
+	std::vector<vk::BufferCopy> copies;
+	for (const auto& range: taken) {
+		auto unbuffered = range.address;
+		ForEachBufferPart(range.address, range.End(),
+		                  [&](BufferId id, uint64_t first, uint64_t last) {
+			                  if (unbuffered < first) {
+				                  m_consumed_unbuffered.Add(unbuffered, first - unbuffered);
+			                  }
+			                  unbuffered   = last;
+			                  auto& buffer = m_slot_buffers[id];
+			                  copies.clear();
+			                  copies.emplace_back(0, buffer.Offset(first), last - first);
+			                  if (const auto source = UploadCopies(buffer, copies, last - first)) {
+				                  RecordUpload(buffer, source, copies);
+			                  }
+		                  });
+		if (unbuffered < range.End()) {
+			m_consumed_unbuffered.Add(unbuffered, range.End() - unbuffered);
+		}
+	}
+	return !taken.empty();
 }
 
 void BufferCache::RunGarbageCollector() {

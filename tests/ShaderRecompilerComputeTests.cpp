@@ -10489,6 +10489,104 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Guest threads store into a range while its CPU-modified state is consumed
+  // over and over (a metadata check of memory the guest reuses): every store
+  // reaches the buffer that holds the range, whichever step of the consumption
+  // it lands in.
+  void CheckConsumedConcurrentStores() {
+    constexpr const char *name = "ConsumedConcurrentStores";
+    constexpr uint64_t size = 16ull * 1024 * 1024;
+    constexpr auto pages = size / TRACKER_PAGE_SIZE;
+    constexpr u32 rounds = 4;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                BufferCache::CACHING_PAGESIZE, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(
+                    &mapped, size, 0x3, 0, direct,
+                    BufferCache::CACHING_PAGESIZE) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, size);
+    auto readback = CreateHostBuffer(name, pages * sizeof(u32),
+                                     vk::BufferUsageFlagBits::eTransferDst, {});
+    for (u32 round = 1; round <= rounds; round++) {
+      (void)cache.ObtainBuffer(base, size, false);
+      std::atomic<bool> stored{false};
+      std::thread guest([&] {
+        for (uint64_t i = 0; i < pages; i++) {
+          // Each page once a round: a dropped store has no later one to hide
+          // it. The bytes come first and the report of a write fault after
+          // them, so a consumption that sees the page modified finds its bytes.
+          const auto address = base + i * TRACKER_PAGE_SIZE;
+          LibKernel::Memory::WriteBacking(address, &round, sizeof(round));
+          cache.InvalidateMemory(address, sizeof(round), true);
+        }
+        stored.store(true, std::memory_order_release);
+      });
+      bool last = false;
+      while (!last) {
+        last = stored.load(std::memory_order_acquire);
+        (void)cache.ConsumeCpuModified(base, size);
+      }
+      guest.join();
+      Require(name, "consumed", !cache.IsRegionCpuModified(base, size),
+              "a guest store was left unreported");
+      const auto [buffer, offset] = cache.ObtainBuffer(base, size, false);
+      auto command = scheduler.Current().Handle();
+      const vk::MemoryBarrier before{
+          .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+          .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+      command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                              vk::PipelineStageFlagBits::eTransfer, {}, 1,
+                              &before, 0, nullptr, 0, nullptr);
+      std::vector<vk::BufferCopy> copies(pages);
+      for (uint64_t i = 0; i < pages; i++) {
+        copies[i] = vk::BufferCopy{offset + i * TRACKER_PAGE_SIZE,
+                                   i * sizeof(u32), sizeof(u32)};
+      }
+      command.copyBuffer(buffer->Handle(), readback.buffer,
+                         static_cast<uint32_t>(copies.size()), copies.data());
+      const vk::MemoryBarrier after{
+          .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+          .dstAccessMask = vk::AccessFlagBits::eHostRead};
+      command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                              vk::PipelineStageFlagBits::eHost, {}, 1, &after,
+                              0, nullptr, 0, nullptr);
+      scheduler.Finish();
+      const auto values = ReadBuffer(name, readback, pages);
+      const auto missing = std::count_if(values.begin(), values.end(),
+                                         [&](u32 v) { return v != round; });
+      if (missing != 0) {
+        std::printf("round %u: %lld of %llu pages lack their store\n", round,
+                    static_cast<long long>(missing),
+                    static_cast<unsigned long long>(pages));
+      }
+      Require(name, "every store reached the buffer", missing == 0,
+              "a store made while the range was consumed was dropped");
+    }
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+    DestroyBuffer(&readback);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckBdaSyncUploads() {
     constexpr const char *name = "BdaSyncUploads";
     constexpr auto page = BufferCache::CACHING_PAGESIZE;
@@ -81357,6 +81455,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckColorClearCheck();
     vulkan.CheckConsumedCpuStores();
+    vulkan.CheckConsumedConcurrentStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckWrittenBackClearKeys();
@@ -81646,6 +81745,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckColorClearCheck();
     vulkan.CheckConsumedCpuStores();
+    vulkan.CheckConsumedConcurrentStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckDccConstantBlocks();
     vulkan.CheckSampledDccClear();
@@ -82174,6 +82274,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckColorClearCheck();
     vulkan.CheckConsumedCpuStores();
+    vulkan.CheckConsumedConcurrentStores();
     vulkan.CheckWatchedRangeWrites();
     vulkan.CheckDccConstantBlocks();
     vulkan.CheckSampledDccClear();
