@@ -259,6 +259,9 @@ static void PrintUsage() {
 	    "  --no-shared-pipeline-list            Do not build the pipelines of the list shipped\n"
 	    "                                       next to the emulator\n"
 	    "                                       (pipeline-lists/<title id>.kyplist).\n");
+	::printf("  --no-shader-progress                 Do not show the progress of shaders built in\n"
+	         "                                       the background on the screen and in the\n"
+	         "                                       window title.\n");
 	::printf(
 	    "  --no-gpu-core-reservation            Do not reserve a CPU core for the GPU command\n"
 	    "                                       processor thread.\n");
@@ -486,6 +489,7 @@ static constexpr Flag FLAGS[] = {
     {"--no-stale-pipeline-rebuild", &ConfigOptions::stale_pipeline_rebuild, false},
     {"--no-boot-precompile", &ConfigOptions::boot_precompile, false},
     {"--no-shared-pipeline-list", &ConfigOptions::shared_pipeline_list, false},
+    {"--no-shader-progress", &ConfigOptions::shader_progress, false},
     {"--no-gpu-core-reservation", &ConfigOptions::gpu_core_reservation, false},
     {"--gpu-thread-priority", &ConfigOptions::gpu_thread_priority},
     {"--no-gpu-thread-priority", &ConfigOptions::gpu_thread_priority, false},

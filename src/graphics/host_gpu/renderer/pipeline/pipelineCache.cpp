@@ -1868,6 +1868,11 @@ PipelineCache::~PipelineCache() {
 	}
 }
 
+void PipelineCache::ShowBuildProgress(Common::ShaderProgress& sign) {
+	m_build_sign = &sign;
+	m_precompile_progress.SetSign(&sign);
+}
+
 void PipelineCache::StartProgramPreparation(uint32_t thread_count) {
 	m_program_cache->StartPreparation(thread_count);
 }
@@ -2267,6 +2272,9 @@ void PipelineCache::SetCreatedCode(std::unique_ptr<ShaderCodeStore> store) {
 			if (m_list_open && m_list_resolver != nullptr && m_precompile_queue != nullptr) {
 				auto resolved = m_list_resolver->OnCode(shader.code);
 				if (!resolved.Empty()) {
+					if (m_build_sign != nullptr) {
+						m_build_sign->NoteGrowth(Common::ShaderProgress::NowNs());
+					}
 					m_precompile_progress.Hold();
 					QueueResolved(std::move(resolved));
 					if (m_precompile_progress.EndQueueing() && !m_precompile_only) {
@@ -2378,7 +2386,10 @@ void PipelineCache::EnqueuePrecompileJob(uint64_t key, std::string label, Precom
 	                            : m_precompile_queue->Enqueue(key, std::move(job), order);
 	if (!queued) {
 		progress.Rejected();
-	} else if (order < PrecompileCreatedOrder) {
+		return;
+	}
+	progress.Accepted();
+	if (order < PrecompileCreatedOrder) {
 		m_last_recorded_enqueue.store(std::chrono::steady_clock::now().time_since_epoch().count(),
 		                              std::memory_order_relaxed);
 	}
@@ -2814,6 +2825,9 @@ void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created, bo
 	    m_precompile_attempts != nullptr ? m_precompile_attempts->RetriedCount() : 0);
 	// Entries of the list whose shaders the guest has not created stay queueable while it runs.
 	m_list_open = !m_precompile_only && m_list_resolver != nullptr && m_list_resolver->Pending();
+	if (m_build_sign != nullptr) {
+		m_build_sign->SetOpenEnded(m_list_open, Common::ShaderProgress::NowNs());
+	}
 	if (progress.EndQueueing() && !m_precompile_only) {
 		LogPrecompileStats("done");
 	}

@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/shaderProgress.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheHistory.h"
@@ -167,6 +168,9 @@ public:
 	// program then takes its translation and module instead of translating it on the GPU thread.
 	// Zero, or shader dumps and logs, start nothing.
 	void StartProgramPreparation(uint32_t thread_count);
+	// Shows the progress of the background builds (every run below and above that queues them) on
+	// `sign`. Call before any of them starts.
+	void ShowBuildProgress(Common::ShaderProgress& sign);
 	struct ProgramPreparationCounts {
 		// Programs queued, translated, and whose records no longer translate.
 		uint64_t queued   = 0;
@@ -408,6 +412,8 @@ private:
 	std::array<size_t, 3>                   m_share_written {};
 	std::unique_ptr<ProgramPrecompileQueue> m_precompile_queue;
 	PrecompileProgress                      m_precompile_progress;
+	// Where the player sees m_precompile_progress (ShowBuildProgress); may be null.
+	Common::ShaderProgress* m_build_sign = nullptr;
 	// Set by precompile builds that added to the driver cache; the GPU thread checkpoints it.
 	std::atomic<bool> m_precompile_dirty {false};
 	// A precompile build that runs: when it started, and whether it has finished or timed out

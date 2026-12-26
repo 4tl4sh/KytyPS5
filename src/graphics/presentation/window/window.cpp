@@ -7,6 +7,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/shaderProgress.h"
 #include "common/stringUtils.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
@@ -900,7 +901,16 @@ int WindowPrecompilePipelines() {
 	const auto threads = std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u);
 	SDL_SetWindowTitle(g_window->window, "Kyty: precompiling pipelines");
 	// The window keeps answering messages, so that Windows does not end the process as hung.
-	const auto pump = [] {
+	const auto pump = [shown = std::string {}]() mutable {
+		// Nothing is drawn in this window: its title tells how far the builds are.
+		if (Config::ShaderProgressEnabled()) {
+			auto text = Common::ShaderProgress::Text(
+			    Common::ShaderProgress::Get().Counts(Common::ShaderProgress::NowNs()));
+			if (text != shown) {
+				shown = std::move(text);
+				SDL_SetWindowTitle(g_window->window, ("Kyty: precompiling | " + shown).c_str());
+			}
+		}
 		SDL_Event event;
 		while (SDL_PollEvent(&event)) {
 			if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
@@ -1033,6 +1043,11 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 	if (const auto marker = Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs());
 	    marker != 0) {
 		text += fmt::format(" | Marker {}", marker);
+	}
+	if (const auto shaders = Common::ShaderProgress::Get().Shown(Common::ShaderProgress::NowNs());
+	    shaders.kind != Common::ShaderProgress::Kind::None) {
+		// In front: the rest does not fit into the title bar of a small window.
+		text = Common::ShaderProgress::Text(shaders) + " | " + text;
 	}
 
 	SDL_SetWindowTitle(window, text.c_str());

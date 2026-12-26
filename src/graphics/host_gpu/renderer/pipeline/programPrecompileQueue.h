@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/shaderProgress.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCompileQueue.h"
 
@@ -54,12 +55,25 @@ public:
 		EXIT_IF(m_open != 0);
 		m_open = 1;
 	}
-	// Accounts for a job the queue accepted; call before the job can run.
+	// Shows the run's counts to the player from now on; null (the default) shows nothing. Call
+	// before the first run.
+	void SetSign(Common::ShaderProgress* sign) {
+		std::lock_guard lock(m_mutex);
+		m_sign = sign;
+	}
+	// Accounts for a job the queue is about to be given; call before the job can run, then
+	// Accepted or Rejected.
 	void Queued() {
 		std::lock_guard lock(m_mutex);
 		EXIT_IF(m_open == 0);
 		m_open++;
 		m_counts.queued++;
+	}
+	// The queue took the job. The sign waits for this: keys that are queued already and thus
+	// rejected are no work.
+	void Accepted() {
+		std::lock_guard lock(m_mutex);
+		UpdateSign();
 	}
 	// Takes back a Queued() whose job the queue did not accept.
 	void Rejected() {
@@ -67,6 +81,7 @@ public:
 		EXIT_IF(m_open < 2 || m_counts.queued == 0);
 		m_open--;
 		m_counts.queued--;
+		UpdateSign();
 	}
 	// Queues more jobs into a run that may have completed (list entries whose shaders the guest
 	// created later); EndQueueing ends it again.
@@ -95,6 +110,7 @@ public:
 			case PrecompileOutcome::TimedOut: m_counts.timed_out++; break;
 			case PrecompileOutcome::Provided: m_counts.provided++; break;
 		}
+		UpdateSign();
 		return --m_open == 0;
 	}
 	[[nodiscard]] Counts Get() {
@@ -106,6 +122,7 @@ public:
 		std::lock_guard lock(m_mutex);
 		EXIT_IF(m_open != 0);
 		m_counts = {};
+		UpdateSign();
 	}
 	// Whether a run was started and every job it queued has finished (or timed out).
 	[[nodiscard]] bool Complete() {
@@ -114,8 +131,17 @@ public:
 	}
 
 private:
-	std::mutex m_mutex;
-	Counts     m_counts;
+	void UpdateSign() {
+		if (m_sign != nullptr) {
+			// A provided pipeline was queued again and counts when that build finishes.
+			m_sign->Publish(m_counts.queued - m_counts.provided,
+			                m_counts.finished - m_counts.provided, Common::ShaderProgress::NowNs());
+		}
+	}
+
+	std::mutex              m_mutex;
+	Counts                  m_counts;
+	Common::ShaderProgress* m_sign = nullptr;
 	// Jobs queued and not finished, plus one while queueing.
 	uint64_t m_open = 0;
 };

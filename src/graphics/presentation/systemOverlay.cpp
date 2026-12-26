@@ -6,6 +6,7 @@
 #include "common/file.h"
 #include "common/localization.h"
 #include "common/logging/log.h"
+#include "common/shaderProgress.h"
 #include "common/stringUtils.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -712,13 +713,17 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor        = GetHostInputTouchPadVisualState();
-	const auto marker        = Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs());
+	const auto now           = Common::DiagnosticMarker::NowNs();
+	const auto marker        = Common::DiagnosticMarker::Shown(now);
+	const auto shaders       = Common::ShaderProgress::Get().Revision(now);
 	return {core.active || dialog.active || system.active || trophy_active || splash ||
 	            cursor.enabled || marker != 0,
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
 	            PerformanceOverlayRevision() +
-	            (static_cast<decltype(core.revision)>(marker) << 8u)};
+	            (static_cast<decltype(core.revision)>(marker) << 8u) +
+	            (static_cast<decltype(core.revision)>(shaders) << 24u),
+	        shaders != 0};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -1733,6 +1738,53 @@ struct SystemOverlay::Impl {
 		              IM_COL32(255, 255, 255, 255), text, text + length);
 	}
 
+	// The progress of the shaders built in the background, in the top left corner (games keep
+	// their health and ammunition at the bottom): they slow the game down meanwhile, and the
+	// player should know why.
+	static void DrawShaderProgress(vk::Extent2D frame_extent, float min_top) {
+		using Common::ShaderProgress;
+		const auto view = ShaderProgress::Get().Shown(ShaderProgress::NowNs());
+		if (view.kind == ShaderProgress::Kind::None) {
+			return;
+		}
+		const float scale = std::clamp(std::min(static_cast<float>(frame_extent.width) / 1920.0f,
+		                                        static_cast<float>(frame_extent.height) / 1080.0f),
+		                               0.65f, 1.25f);
+		const auto  text  = ShaderProgress::Text(view);
+		const auto* text_begin = text.data();
+		const auto* text_end   = text_begin + text.size();
+		const float size       = 30.0f * scale;
+		const float pad        = 12.0f * scale;
+		const float bar        = 6.0f * scale;
+		const auto extent = ImGui::GetFont()->CalcTextSizeA(size, std::numeric_limits<float>::max(),
+		                                                    0.0f, text_begin, text_end);
+		// Wide enough for five digits of five, so that the box does not change with the count.
+		const float  width  = std::max(extent.x, 500.0f * scale);
+		const float  height = extent.y + bar + 2.5f * pad;
+		// Below the marker sign while that shows.
+		const bool marker = Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs()) != 0;
+		const ImVec2 top_left {32.0f * scale, std::max(32.0f * scale, min_top + 12.0f) +
+		                                          (marker ? 64.0f * scale : 0.0f)};
+		const float  bottom = top_left.y + height;
+		const ImVec2 bottom_right {top_left.x + width + 2.0f * pad, bottom};
+		auto*        draw = ImGui::GetForegroundDrawList();
+		draw->AddRectFilled(top_left, bottom_right, IM_COL32(24, 26, 32, 235), 10.0f * scale);
+		draw->AddRect(top_left, bottom_right, IM_COL32(255, 255, 255, 28), 10.0f * scale,
+		              ImDrawFlags_RoundCornersAll, 1.0f);
+		draw->AddText(nullptr, size, {top_left.x + pad, top_left.y + pad},
+		              IM_COL32(255, 255, 255, 255), text_begin, text_end);
+		// No bar while the amount of work is not known.
+		if (const float done = ShaderProgress::Fraction(view); done >= 0.0f) {
+			const ImVec2 bar_min {top_left.x + pad, bottom - pad - bar};
+			draw->AddRectFilled(bar_min, {bar_min.x + width, bar_min.y + bar},
+			                    IM_COL32(255, 255, 255, 40), bar * 0.5f);
+			if (done > 0.0f) {
+				draw->AddRectFilled(bar_min, {bar_min.x + width * done, bar_min.y + bar},
+				                    IM_COL32(90, 170, 255, 255), bar * 0.5f);
+			}
+		}
+	}
+
 	void DrawTrophyNotification(vk::Extent2D frame_extent, Clock::time_point now, float min_top) {
 		std::erase_if(retired_trophy_images, [](const auto& texture) {
 			if (texture->Status != ImTextureStatus_Destroyed) {
@@ -1870,7 +1922,9 @@ struct SystemOverlay::Impl {
 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
-		    Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs()) == 0) {
+		    Common::DiagnosticMarker::Shown(Common::DiagnosticMarker::NowNs()) == 0 &&
+		    Common::ShaderProgress::Get().Shown(Common::ShaderProgress::NowNs()).kind ==
+		        Common::ShaderProgress::Kind::None) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -1912,6 +1966,7 @@ struct SystemOverlay::Impl {
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
 		DrawMarkerSign(frame_extent, performance_bottom);
+		DrawShaderProgress(frame_extent, performance_bottom);
 		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
 		ImGui::Render();
 		extent = frame_extent;

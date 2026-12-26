@@ -18,8 +18,12 @@ namespace Libs::Graphics {
 struct GraphicContext;
 
 struct SystemOverlayVisualState {
+	// Something animated is shown: the overlay is redrawn at every vertical blank.
 	bool     active;
+	// Changes when what is shown is out of date.
 	uint64_t revision;
+	// Something is shown that is only redrawn with a frame of the guest or a new revision.
+	bool passive = false;
 };
 
 void                     InitializeSplashScreen(const std::filesystem::path& sce_sys);

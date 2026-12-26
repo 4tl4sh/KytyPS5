@@ -281,6 +281,10 @@ bool SharedPipelineListEnabled() {
 	return g_config->shared_pipeline_list;
 }
 
+bool ShaderProgressEnabled() {
+	return g_config->shader_progress;
+}
+
 bool GpuCoreReservationEnabled() {
 	return g_config->gpu_core_reservation;
 }

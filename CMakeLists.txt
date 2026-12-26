@@ -1167,6 +1167,8 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --occlusion-queries)
 	add_test(NAME emulator_shared_pipeline_list_off
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shared-pipeline-list)
+	add_test(NAME emulator_shader_progress_off
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --no-shader-progress)
 	add_test(NAME emulator_merge_pipeline_lists_usage
 	         COMMAND $<TARGET_FILE:kyty_emulator> --merge-pipeline-lists)
 	set_tests_properties(emulator_merge_pipeline_lists_usage PROPERTIES WILL_FAIL TRUE)

@@ -516,6 +516,158 @@ void TestPrecompileQueue() {
   }
 }
 
+// The text, the bar and the delays of the sign for shaders built in the
+// background.
+void TestShaderProgress() {
+  using Common::ShaderProgress;
+  using Kind = ShaderProgress::Kind;
+  using View = ShaderProgress::View;
+  constexpr uint64_t second = 1'000'000'000;
+  constexpr uint64_t t0 = 1000 * second;
+  Check(ShaderProgress::Text({}).empty(), "no sign has no text");
+  Check(ShaderProgress::Text({Kind::Building, 1234, 5600}) ==
+            "Building shaders: 1,234 of 5,600",
+        "counts are shown with their total");
+  Check(ShaderProgress::Text({Kind::Building, 1234567, 0}) ==
+            "Building shaders: 1,234,567 so far",
+        "an unknown total is not shown");
+  Check(ShaderProgress::Text({Kind::Building, 0, 0}) == "Building shaders",
+        "nothing built yet of an unknown total");
+  Check(ShaderProgress::Text({Kind::Building, 0, 100}) ==
+            "Building shaders: 0 of 100",
+        "three digits have no separator");
+  Check(ShaderProgress::Text({Kind::Ready, 0, 0}) == "Shaders ready",
+        "the end is told");
+  Check(ShaderProgress::Fraction({Kind::Building, 25, 100}) == 0.25f,
+        "the bar shows the finished part");
+  Check(ShaderProgress::Fraction({Kind::Building, 25, 0}) < 0.0f &&
+            ShaderProgress::Fraction({Kind::Ready, 0, 0}) < 0.0f,
+        "no bar without a total");
+  {
+    ShaderProgress sign;
+    Check(sign.Shown(t0) == View{} && sign.Revision(t0) == 0,
+          "nothing before the first build");
+    sign.SetOpenEnded(false, t0);
+    sign.Publish(100, 0, t0);
+    Check(sign.Shown(t0 + ShaderProgress::ShowDelayNs - 1) == View{},
+          "short work gets no sign");
+    Check(sign.Counts(t0) == View{Kind::Building, 0, 100},
+          "the plain counts have no delay");
+    sign.Publish(100, 30, t0 + second);
+    const auto shown = t0 + ShaderProgress::ShowDelayNs;
+    Check(sign.Shown(shown) == View{Kind::Building, 30, 100},
+          "longer work is shown with its counts");
+    Check(sign.Revision(shown) != 0 &&
+              sign.Revision(shown) !=
+                  sign.Revision(shown + ShaderProgress::RefreshNs),
+          "the sign asks to be redrawn while it counts");
+    const auto end = t0 + 60 * second;
+    sign.Publish(100, 100, end);
+    Check(sign.Shown(end).kind == Kind::Ready, "the end is shown at once");
+    Check(sign.Revision(end) == sign.Revision(end + second),
+          "a sign that does not change is not redrawn");
+    Check(sign.Shown(end + ShaderProgress::ReadyNs - 1).kind == Kind::Ready &&
+              sign.Shown(end + ShaderProgress::ReadyNs) == View{},
+          "the sign goes away after the end");
+    // One late build is not worth a sign, also when it ends.
+    const auto late = end + 100 * second;
+    sign.Publish(101, 100, late);
+    Check(sign.Shown(late + second) == View{}, "a late build starts anew");
+    sign.Publish(101, 101, late + second);
+    Check(sign.Shown(late + second) == View{}, "short work has no end sign");
+  }
+  {
+    // Entries of a list that wait for the guest's shaders.
+    ShaderProgress sign;
+    sign.Publish(50, 0, t0);
+    sign.SetOpenEnded(true, t0);
+    const auto early = t0 + 5 * second;
+    Check(sign.Shown(early) == View{Kind::Building, 0, 0},
+          "the total is unknown before the guest adds work");
+    sign.NoteGrowth(early);
+    sign.Publish(400, 50, early);
+    Check(sign.Shown(early + ShaderProgress::SettleNs - 1).total == 0,
+          "the total is unknown while it grows");
+    Check(sign.Shown(early + ShaderProgress::SettleNs) ==
+              View{Kind::Building, 50, 400},
+          "a total that stopped growing is shown");
+    // A pause between two batches neither ends nor restarts the sign.
+    const auto pause = early + 20 * second;
+    sign.Publish(400, 400, pause);
+    Check(sign.Shown(pause + ShaderProgress::PauseNs - 1).kind ==
+              Kind::Building,
+          "a short pause is not the end");
+    Check(sign.Shown(pause + ShaderProgress::PauseNs).kind == Kind::Ready,
+          "a longer pause is");
+    sign.NoteGrowth(pause + ShaderProgress::PauseNs);
+    sign.Publish(500, 400, pause + ShaderProgress::PauseNs);
+    Check(sign.Shown(pause + ShaderProgress::PauseNs) ==
+              View{Kind::Building, 400, 0},
+          "work that comes back continues the sign");
+  }
+  {
+    // Work that never grew: the total is trusted after a while.
+    ShaderProgress sign;
+    sign.Publish(50, 1, t0);
+    sign.SetOpenEnded(true, t0);
+    Check(sign.Shown(t0 + ShaderProgress::FirstGrowthNs - 1).total == 0 &&
+              sign.Shown(t0 + ShaderProgress::FirstGrowthNs).total == 50,
+          "a total nothing was added to is shown after a minute");
+  }
+}
+
+// What PrecompileProgress tells the sign.
+void TestPrecompileProgressSign() {
+  using Common::ShaderProgress;
+  using View = ShaderProgress::View;
+  const auto counts = [](const ShaderProgress &sign) {
+    return sign.Counts(ShaderProgress::NowNs());
+  };
+  const auto building = [](uint64_t done, uint64_t total) {
+    return View{ShaderProgress::Kind::Building, done, total};
+  };
+  // Far enough ahead for every delay, and never past the end of the sign.
+  const auto later = [] {
+    return ShaderProgress::NowNs() + 100'000'000'000ull;
+  };
+  ShaderProgress sign;
+  PrecompileProgress progress;
+  progress.SetSign(&sign);
+  progress.BeginQueueing();
+  progress.Queued();
+  Check(counts(sign) == building(0, 0), "a job counts once it is accepted");
+  progress.Rejected();
+  Check(sign.Shown(later()) == View{}, "a rejected job is no work");
+  progress.Queued();
+  progress.Accepted();
+  progress.Queued();
+  progress.Accepted();
+  Check(counts(sign) == building(0, 2) && sign.Shown(later()) == building(0, 2),
+        "accepted jobs are the work");
+  // A pipeline the replaced cache provides is queued again before its first
+  // job counts as finished.
+  progress.Queued();
+  progress.Accepted();
+  Check(!progress.Finish(PrecompileOutcome::Provided, 0), "the run goes on");
+  Check(counts(sign) == building(0, 2), "a provided pipeline counts once");
+  Check(!progress.Finish(PrecompileOutcome::Compiled, 5), "the run goes on");
+  Check(counts(sign) == building(1, 2), "a finished build is counted");
+  Check(!progress.EndQueueing(), "a job is left");
+  Check(progress.Finish(PrecompileOutcome::TimedOut, 0), "the run is over");
+  Check(sign.Shown(later()) == View{}, "no work is left");
+  progress.Reset();
+  Check(counts(sign) == building(0, 0), "a new run counts from zero");
+  // The last build finishes while a job that will be rejected is counted.
+  progress.BeginQueueing();
+  progress.Queued();
+  progress.Accepted();
+  progress.Queued();
+  Check(!progress.Finish(PrecompileOutcome::Cached, 0), "queueing goes on");
+  progress.Rejected();
+  Check(progress.EndQueueing(), "the run is over");
+  Check(sign.Shown(later()) == View{}, "a rejected job leaves no work behind");
+}
+
 void TestPrecompileProgress() {
   {
     PrecompileProgress progress;
@@ -680,6 +832,8 @@ int main() {
   TestMemoryOnly();
   TestPrecompileQueue();
   TestPrecompileProgress();
+  TestShaderProgress();
+  TestPrecompileProgressSign();
   TestCreatedShaders();
   TestPrecompileAttempts();
   std::printf("ProgramManifestTests: all tests passed\n");

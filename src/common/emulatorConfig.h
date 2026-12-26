@@ -134,6 +134,8 @@ struct ConfigOptions {
 	// A session builds the entries of the pipeline list shipped next to the emulator
 	// (pipeline-lists/<title>.kyplist) in the background.
 	bool shared_pipeline_list = true;
+	// The overlay and the window title show the progress of the background pipeline builds.
+	bool shader_progress = true;
 	// The GPU command processor thread reserves a CPU core (Common::Thread::ReserveCore...).
 	bool                   gpu_core_reservation            = true;
 	// The GPU command processor thread runs above normal priority (--gpu-thread-priority).
@@ -302,6 +304,7 @@ bool     RebuildPipelineCacheEnabled();
 bool     StalePipelineRebuildEnabled();
 bool     BootPrecompileEnabled();
 bool                  SharedPipelineListEnabled();
+bool                  ShaderProgressEnabled();
 bool     GpuCoreReservationEnabled();
 bool                  GpuThreadPriorityEnabled();
 bool                  PowerThrottlingOptOutEnabled();
