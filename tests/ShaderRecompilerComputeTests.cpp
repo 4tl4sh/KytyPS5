@@ -4355,6 +4355,81 @@ public:
     std::printf("[host]    %-32s ok\n", "SchedulerTimeline");
   }
 
+  // The priority thread, the threads waiting for its operations and shutdown
+  // share one condition: no wake-up of the priority thread may be lost.
+  void CheckSchedulerWakeUps() {
+    EnsureRuntimeContext();
+    constexpr const char *name = "SchedulerWakeUps";
+    const auto spin = [](int steps) {
+      for (volatile int step = 0; step < steps; step = step + 1) {
+      }
+    };
+    const auto wait_for = [](const std::atomic<int> &value, int expected,
+                             const char *text) {
+      const auto until =
+          std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (value.load() < expected) {
+        if (std::chrono::steady_clock::now() > until) {
+          // The sleeping threads cannot be joined.
+          std::fprintf(stderr, "[host]    %s: %s, round %d\n", name, text,
+                       expected);
+          std::fflush(stderr);
+          std::_Exit(EXIT_FAILURE);
+        }
+        std::this_thread::yield();
+      }
+    };
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    {
+      constexpr int rounds = 20000;
+      constexpr int delay_steps = 400;
+      CommandScheduler scheduler(Renderer(), m_runtime_context);
+      scheduler.Begin(registers, user_config, shaders);
+      (void)scheduler.Current().Handle();
+      scheduler.Flush();
+      std::atomic<int> queued{0};
+      std::atomic<int> ran{0};
+      std::atomic<int> returned{0};
+      std::jthread waiter([&] {
+        for (int round = 1; round <= rounds; ++round) {
+          while (queued.load() != round) {
+          }
+          spin(round % delay_steps);
+          scheduler.WaitPriorityOperations(scheduler.CurrentTick());
+          returned = round;
+        }
+      });
+      for (int round = 1; round <= rounds; ++round) {
+        spin(delay_steps);
+        queued = round;
+        spin(delay_steps / 2);
+        // Nothing is recorded, so the operation waits for the flushed work.
+        scheduler.DeferPriorityOperationAfterRecorded(
+            [&ran, round] { ran = round; });
+        wait_for(ran, round, "a priority operation did not run");
+        wait_for(returned, round, "a waiter of an operation did not return");
+      }
+    }
+    // Shutdown reaches the priority thread while it goes back to sleep.
+    constexpr int shutdowns = 2000;
+    constexpr int delay_step = 100;
+    for (int round = 0; round < shutdowns; ++round) {
+      std::atomic<int> finished{0};
+      std::jthread owner([&] {
+        CommandScheduler scheduler(Renderer(), m_runtime_context);
+        scheduler.Begin(registers, user_config, shaders);
+        scheduler.DeferPriorityOperationAfterRecorded(
+            [&spin, round] { spin(round % 400 * delay_step); });
+        scheduler.Shutdown();
+        finished = 1;
+      });
+      wait_for(finished, 1, "a shutdown did not return");
+    }
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckGpuMappedRangeLifecycle() {
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -81303,6 +81378,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckSchedulerTimeline();
+    vulkan.CheckSchedulerWakeUps();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--host-image-allocation-only") == 0) {
@@ -82239,6 +82315,7 @@ int main(int argc, char **argv) {
   CheckWave64WholeWaveResults();
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();
+  vulkan.CheckSchedulerWakeUps();
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();

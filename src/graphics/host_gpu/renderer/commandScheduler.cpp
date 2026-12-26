@@ -154,7 +154,11 @@ void CommandScheduler::Shutdown() {
 	m_master.Wait(CurrentTick() - 1);
 	PopPendingOperations();
 	DrainPriorityOperations();
-	m_priority_thread.request_stop();
+	{
+		// The priority thread checks for the stop under the mutex before it sleeps.
+		std::lock_guard lock(m_operation_mutex);
+		m_priority_thread.request_stop();
+	}
 	m_operation_available.notify_all();
 	if (m_priority_thread.joinable()) {
 		m_priority_thread.join();
@@ -341,7 +345,9 @@ uint64_t CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operati
 		m_last_queued_tick = std::max(m_last_queued_tick, tick);
 		lock.unlock();
 		if (priority) {
-			m_operation_available.notify_one();
+			// The priority thread shares the condition with the threads that wait for its
+			// operations; one of them alone could take the wake-up.
+			m_operation_available.notify_all();
 		}
 		return tick;
 	}
