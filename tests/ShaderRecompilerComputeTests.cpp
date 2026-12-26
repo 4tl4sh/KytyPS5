@@ -213,6 +213,18 @@ static_assert(ImageSubresources{2, 6}.Covers(ImageSubresources{2, 6}));
 static_assert(!ImageSubresources{2, 6}.Covers(ImageSubresources{3, 6}));
 static_assert(!ImageSubresources{2, 6}.Covers(ImageSubresources{2, 7}));
 
+struct GuestGpuTestAccess {
+  // The processor of a queue (0 graphics, 1 + n compute queue 0x20 + n).
+  static CommandProcessor &Processor(GuestGpu &gpu, uint32_t queue) {
+    return gpu.GetProcessor(queue);
+  }
+  // GPU thread: the queue whose submission runs next.
+  static void RunNext(GuestGpu &gpu, uint32_t queue) {
+    Common::LockGuard lock(gpu.m_queue_mutex);
+    gpu.m_next_queue = queue;
+  }
+};
+
 struct CommandProcessorTestAccess {
   // Leaves `location` as an earlier native indirect draw would: its value is
   // the base vertex of the single non-indexed record at `args_address`.
@@ -1687,7 +1699,15 @@ bool TestGpuIdleSubmit() {
   return submit != nullptr && std::strcmp(submit, "1") == 0;
 }
 
+// KYTY_TEST_DEFERRED_READBACKS=0: every packet waits for the GPU's bytes.
+bool TestDeferredReadbacks() {
+  const char *defer = std::getenv("KYTY_TEST_DEFERRED_READBACKS");
+  return defer == nullptr || std::strcmp(defer, "0") != 0;
+}
+
 void LoadTestConfig(Config::ConfigOptions options) {
+  options.deferred_readbacks =
+      options.deferred_readbacks && TestDeferredReadbacks();
   options.lazy_bda_sync = TestLazyBdaSync();
   options.gpu_idle_submit = TestGpuIdleSubmit();
   // No case asks for guest-thread copies through here; a case's own choice of
@@ -26077,6 +26097,285 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "native depth HTile allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A packet of one guest queue that needs bytes the GPU still writes does not
+  // stop the GPU thread while another queue can run: its stream is suspended
+  // until the bytes are written, and it then sees them. The GPU is held at a
+  // gate, so the other queue can only run while the packet waits.
+  void CheckReadbackSuspend() {
+    constexpr const char *name = "ReadbackSuspend";
+    constexpr uintptr_t base = 0x0000000208a00000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t table = base + 0x1000;
+    constexpr uint64_t sources = base + 0x8000;
+    constexpr uint64_t output = base + 0x10000;
+    constexpr uint64_t arguments = base + 0x20000;
+    constexpr uint64_t commands = base + 0x30000;
+    constexpr uint32_t groups = 4;
+
+    // s[0:3] = output V#, s[4:5] = address of the source V#, s6 = workgroup X.
+    std::vector<u32> consumer{
+        EncodeSmem0(0x02, 8, 2), // s_load_dwordx4 s[8:11], s[4:5], 0
+        EncodeSmem1(0, 125),
+        EncodeSopp(0x0c, 0),                  // s_waitcnt
+        EncodeVop1(0x01, 2, 6),               // v_mov_b32 v2, s6
+        EncodeVop2(0x1a, 2, InlineU32(2), 2), // v_lshlrev_b32 v2, 2, v2
+        EncodeMubuf0(0x0cu),
+        EncodeMubuf1(1, 2, 2), // buffer_load_dword v1, v2, s[8:11]
+        EncodeSopp(0x0c, 0),
+        EncodeMubuf0(0x1cu),
+        EncodeMubuf1(1, 0, 2)}; // buffer_store_dword v1, v2, s[0:3]
+    AppendEnd(&consumer);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(consumer.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<uint32_t>(
+                           consumer.size() * sizeof(u32))});
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x10000, 0, &direct_offset) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x10000) ==
+                    0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    // Two source tables: 0x100 + i and 0x200 + i.
+    for (u32 i = 0; i < 64; i++) {
+      reinterpret_cast<u32 *>(sources)[i] = 0x100u + i;
+      reinterpret_cast<u32 *>(sources + 0x1000)[i] = 0x200u + i;
+    }
+
+    vk::SemaphoreTypeCreateInfo timeline_type{};
+    timeline_type.sType = vk::StructureType::eSemaphoreTypeCreateInfo;
+    timeline_type.semaphoreType = vk::SemaphoreType::eTimeline;
+    vk::SemaphoreCreateInfo timeline_create{};
+    timeline_create.sType = vk::StructureType::eSemaphoreCreateInfo;
+    timeline_create.pNext = &timeline_type;
+    vk::Semaphore gate = nullptr;
+    Require(name, "gate",
+            m_runtime_context.device.createSemaphore(
+                &timeline_create, nullptr, &gate) == vk::Result::eSuccess,
+            "failed to create the GPU gate");
+    uint64_t gate_value = 0;
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    auto &gpu = context.GetGpu();
+    auto &cache = context.GetBufferCache();
+    auto &scheduler = context.GetCommandScheduler();
+    const auto wait_for = [](const auto &done, int milliseconds) {
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(milliseconds);
+      while (!done()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+          return false;
+        }
+        std::this_thread::yield();
+      }
+      return true;
+    };
+    const auto v_sharp = [](uint64_t address, u32 records) {
+      ShaderBufferResource descriptor{};
+      descriptor.UpdateAddress48(address);
+      descriptor.fields[2] = records;
+      descriptor.fields[3] =
+          DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) |
+          (3u << 28u); // OOB_SELECT: byte offsets against the size.
+      return std::array<u32, 4>{descriptor.fields[0], descriptor.fields[1],
+                                descriptor.fields[2], descriptor.fields[3]};
+    };
+    // GPU writes of the DWORDs, recorded now.
+    const auto gpu_write = [&](uint64_t address, std::span<const u32> values) {
+      const auto [buffer, offset] =
+          cache.ObtainBuffer(address, values.size_bytes(), true);
+      for (size_t i = 0; i < values.size(); i++) {
+        buffer->Fill(offset + i * sizeof(u32), sizeof(u32), values[i]);
+      }
+    };
+    gpu.SendCommandSync([&] {
+      context.MapMemory(base, allocation_size);
+      auto &shaders =
+          GuestGpuTestAccess::Processor(gpu, 1).GetShCtx(); // Queue 0x20.
+      shaders.SetCsShader(
+          {.data_addr = reinterpret_cast<uint64_t>(consumer.data()),
+           .num_thread_x = 1,
+           .num_thread_y = 1,
+           .num_thread_z = 1,
+           .wave_size = 64,
+           .user_sgpr = 6,
+           .tgid_x_en = true});
+      const auto target = v_sharp(output, groups * sizeof(u32));
+      for (u32 i = 0; i < 4; i++) {
+        shaders.SetCsUserSgpr(i, target[i]);
+      }
+      shaders.SetCsUserSgpr(4, static_cast<u32>(table));
+      shaders.SetCsUserSgpr(5, static_cast<u32>(table >> 32u));
+    });
+
+    // Runs `stream` on compute queue 0x20 while the GPU is held behind the
+    // writes `prepare` records, with a graphics stream queued behind it. The
+    // stream must not finish before the gate opens, and the graphics stream
+    // must (`suspends`), or the wait must be the only thing that ran.
+    const auto run = [&](const char *what, const auto &prepare,
+                         std::span<const u32> stream, bool gated,
+                         const auto &finished) {
+      alignas(4) uint32_t other = 0;
+      const auto other_address = reinterpret_cast<uint64_t>(&other);
+      const std::array<u32, 5> graphics{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0u,
+                                        static_cast<u32>(other_address),
+                                        static_cast<u32>(other_address >> 32u),
+                                        1u};
+      const auto before = Common::GpuTiming::Sync().Snapshot();
+      std::binary_semaphore entered{0};
+      std::binary_semaphore release{0};
+      gpu.SendCommand([&] {
+        GuestGpuTestAccess::Processor(gpu, 1).BufferInit();
+        if (gated) {
+          SubmitInfo held;
+          held.AddWait(gate, ++gate_value);
+          scheduler.Flush(held);
+        }
+        prepare();
+        entered.release();
+        release.acquire();
+        GuestGpuTestAccess::RunNext(gpu, 1);
+      });
+      entered.acquire();
+      gpu.SubmitCompute(0x20, stream);
+      gpu.Submit(graphics);
+      release.release();
+      bool passed = true;
+      bool early = false;
+      if (gated) {
+        passed = wait_for(
+            [&] { return std::atomic_ref<uint32_t>(other).load() == 1u; },
+            2000);
+        early = finished();
+        vk::SemaphoreSignalInfo open{};
+        open.sType = vk::StructureType::eSemaphoreSignalInfo;
+        open.semaphore = gate;
+        open.value = gate_value;
+        Require(name, what,
+                m_runtime_context.device.signalSemaphore(&open) ==
+                    vk::Result::eSuccess,
+                "the GPU gate did not open");
+      }
+      gpu.WaitForIdle();
+      gpu.SendCommandSync([&] { scheduler.Finish(); });
+      const auto stalls = Common::GpuTiming::Sync()
+                              .Snapshot()
+                              .Since(before)
+                              .stalls[static_cast<size_t>(
+                                  Common::GpuTiming::StallKind::Readback)];
+      Require(name, what, passed && (!gated || stalls != 0),
+              "the other queue did not run while the packet waited for the "
+              "GPU's bytes (suspended " +
+                  std::to_string(stalls) + " times)");
+      Require(name, what, !early,
+              "the packet ran before the bytes it needs were written");
+    };
+    const auto require_output = [&](const char *what, u32 first) {
+      std::array<u32, groups> actual{};
+      gpu.SendCommandSync([&] {
+        cache.ReadMemory(output, groups * sizeof(u32));
+        Require(name, what,
+                LibKernel::Memory::TryReadBacking(output, actual.data(),
+                                                  sizeof(actual)),
+                "the output could not be read back");
+      });
+      for (u32 group = 0; group < groups; group++) {
+        Require(name, what, actual[group] == first + group,
+                "group " + std::to_string(group) + " wrote " +
+                    Hex(actual[group]) + " instead of " + Hex(first + group));
+      }
+    };
+
+    // A dispatch whose V# is GPU-written: the walk needs it. The first run
+    // compiles the program, the second teaches the cache that its walks read
+    // GPU-written bytes.
+    const std::array<u32, 5> dispatch{KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0),
+                                      groups, 1u, 1u, 0x41u};
+    const auto never = [] { return false; };
+    for (const u32 which : {1u, 0u}) {
+      run(
+          "waiting dispatch",
+          [&] { gpu_write(table, v_sharp(sources + which * 0x1000u, 256)); },
+          dispatch, false, never);
+      require_output("waiting dispatch", which == 0 ? 0x100u : 0x200u);
+    }
+    for (u32 round = 0; round < 4; round++) {
+      const u32 which = (round + 1u) % 2u;
+      run(
+          "GPU-written descriptor",
+          [&] { gpu_write(table, v_sharp(sources + which * 0x1000u, 256)); },
+          dispatch, true, never);
+      require_output("GPU-written descriptor", which == 0 ? 0x100u : 0x200u);
+    }
+
+    // The thread counts of a USE_THREAD_DIMENSIONS indirect dispatch.
+    const std::array<u32, 3> none{0u, 0u, 0u};
+    const std::array<u32, 3> threads{groups, 1u, 1u};
+    run(
+        "GPU-written thread counts",
+        [&] {
+          cache.FillBuffer(output, groups * sizeof(u32), 0u, false);
+          gpu_write(table, v_sharp(sources, 256));
+          gpu_write(arguments, none);
+          gpu_write(arguments, threads);
+        },
+        std::array<u32, 4>{KYTY_PM4(4, Pm4::IT_DISPATCH_INDIRECT, 0),
+                           static_cast<u32>(arguments),
+                           static_cast<u32>(arguments >> 32u), 0x61u},
+        true, never);
+    require_output("GPU-written thread counts", 0x100u);
+
+    // Commands the GPU writes: the old ones store 1, the new ones 2.
+    alignas(4) uint32_t seen = 0;
+    const auto seen_address = reinterpret_cast<uint64_t>(&seen);
+    const auto store = [&](u32 value) {
+      return std::array<u32, 5>{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0u,
+                                static_cast<u32>(seen_address),
+                                static_cast<u32>(seen_address >> 32u), value};
+    };
+    Require(name, "old commands",
+            LibKernel::Memory::TryWriteBacking(commands, store(1).data(),
+                                               sizeof(store(1))),
+            "the old commands could not be written");
+    run(
+        "GPU-written commands", [&] { gpu_write(commands, store(2)); },
+        std::array<u32, 4>{KYTY_PM4(4, Pm4::IT_INDIRECT_BUFFER, 0),
+                           static_cast<u32>(commands),
+                           static_cast<u32>(commands >> 32u), 0x0f200000u | 5u},
+        true, [&] { return std::atomic_ref<uint32_t>(seen).load() != 0u; });
+    Require(name, "GPU-written commands", seen == 2u,
+            "the stream ran old commands (stored " + std::to_string(seen) +
+                ")");
+
+    gpu.SendCommandSync([&] {
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    m_runtime_context.device.destroySemaphore(gate, nullptr);
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -82101,6 +82400,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--readback-suspend-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckReadbackSuspend();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--scalar-walk-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckScalarWalkGpuWrites();
@@ -82461,6 +82765,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   vulkan.CheckScalarWalkGpuWrites();
+  vulkan.CheckReadbackSuspend();
   vulkan.CheckSubmittedDownloadReadback();
   vulkan.CheckHotPageOrdering();
   vulkan.CheckLabelDelivery();

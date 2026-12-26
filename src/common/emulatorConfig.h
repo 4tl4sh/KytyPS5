@@ -153,6 +153,9 @@ struct ConfigOptions {
 	bool                   lazy_bda_sync                   = true;
 	// Submits recorded work before the next label when the GPU has finished everything submitted.
 	bool gpu_idle_submit = true;
+	// A packet that needs bytes the GPU still writes is put off while another guest queue can
+	// run, instead of waiting for the GPU.
+	bool deferred_readbacks = true;
 	// A GPU timestamp that opens a segment of work is taken when the GPU starts on that work.
 	bool positioned_timestamps = true;
 	// Readbacks for stores and resource walks take only the tracker pages they ask for
@@ -312,6 +315,7 @@ bool     SelectionFeedbackEnabled();
 bool     GpuCheckpointsEnabled();
 bool     LazyBdaSyncEnabled();
 bool                  GpuIdleSubmitEnabled();
+bool                  DeferredReadbacksEnabled();
 bool                  PositionedTimestampsEnabled();
 // The narrow readbacks these options give: the choice made for them, otherwise as the
 // guest-thread copies.

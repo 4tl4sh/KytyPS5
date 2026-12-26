@@ -219,9 +219,12 @@ public:
 
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state);
-	// An empty program skips the dispatch.
-	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo& regs,
-	                                ShaderComputeInputInfo&      input_info);
+	// An empty program skips the dispatch. With `missing`, a dispatch whose resources need bytes
+	// recorded GPU work still writes is not evaluated: the ranges are appended there and the
+	// program is empty; the caller runs the dispatch again once they are written.
+	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo&                regs,
+	                                ShaderComputeInputInfo&                     input_info,
+	                                std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state);
 	// With --skip-pending-draws: like GetGraphicsPipeline, but returns null when the draw is to

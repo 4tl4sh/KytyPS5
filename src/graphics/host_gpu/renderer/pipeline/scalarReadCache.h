@@ -7,6 +7,7 @@
 #include <cstring>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -28,6 +29,10 @@ namespace Libs::Graphics {
 // GPU-dirty bytes in the same round trip: a walk that reads several GPU-written tables waits
 // once, not once per table, as long as it reads the tables the previous walk read.
 //
+// A walk whose command can run later (Defer) reads nothing back: it notes the ranges it would
+// have read back and goes on with the bytes the backing holds, so its result is only good for
+// finding those ranges.
+//
 // The backend provides, on the thread that evaluates:
 //   bool     Read(uint64_t address, void* data, uint64_t size);  // backing; false if unmapped
 //   bool     HasGpuDirtyBytes(uint64_t address, uint64_t size);
@@ -48,6 +53,17 @@ public:
 	// must stay valid until that readback or the end of the walk; at most MaxReadBacks are used.
 	void Prefetch(std::span<const ScalarReadRange> ranges) {
 		m_prefetch = ranges.first(std::min(ranges.size(), MaxReadBacks));
+	}
+	// Until Defer(nullptr): a range that needs a readback is appended to `ranges` instead.
+	void               Defer(std::vector<ScalarReadRange>* ranges) { m_deferred = ranges; }
+	[[nodiscard]] bool Deferring() const { return m_deferred != nullptr; }
+	// Whether a read of GPU-dirty bytes was noted instead of being read back (Defer).
+	bool NoteDeferred(uint64_t address, uint64_t size) {
+		if (m_deferred == nullptr) {
+			return false;
+		}
+		m_deferred->emplace_back(address, size);
+		return true;
 	}
 	// The direct-mapped entries for readers that look chunks up themselves: entry i holds the
 	// chunk at Tags()[i] in its ChunkBytes at Data() + i * Stride(). A chunk that is not tagged
@@ -80,7 +96,8 @@ public:
 			if (entry.base != base) {
 				Fill(entry, base);
 			}
-			if (entry.base == base && entry.dirty && m_backend.HasGpuDirtyBytes(address, bytes)) {
+			if (entry.base == base && entry.dirty && m_backend.HasGpuDirtyBytes(address, bytes) &&
+			    !NoteDeferred(address, bytes)) {
 				ReadBack(address, bytes);
 				Fill(entry, base);
 			}
@@ -92,7 +109,8 @@ public:
 			}
 			// A chunk that crosses unmapped memory: read exactly what was asked for.
 		}
-		if (bytes != 0 && m_backend.HasGpuDirtyBytes(address, bytes)) {
+		if (bytes != 0 && m_backend.HasGpuDirtyBytes(address, bytes) &&
+		    !NoteDeferred(address, bytes)) {
 			ReadBack(address, bytes);
 		}
 		if (!m_backend.Read(address, values.data(), bytes)) {
@@ -149,6 +167,7 @@ private:
 	std::array<Entry, Entries>                m_entries;
 	std::array<uint64_t, Entries>             m_tags = MakeEmptyTags();
 	std::span<const ScalarReadRange>          m_prefetch;
+	std::vector<ScalarReadRange>*             m_deferred = nullptr;
 	std::array<ScalarReadRange, MaxReadBacks> m_read_backs {};
 	size_t                                    m_read_back_count = 0;
 };

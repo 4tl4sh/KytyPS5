@@ -294,6 +294,11 @@ static void PrintUsage() {
 	         "                                       stream asks for it. Default: also when the "
 	         "GPU has\n"
 	         "                                       finished everything submitted so far.\n");
+	::printf("  --no-deferred-readbacks              Wait for the GPU at every packet that needs "
+	         "bytes it\n"
+	         "                                       still writes. Default: let other guest queues "
+	         "run\n"
+	         "                                       until they are written.\n");
 	::printf(
 	    "  --no-positioned-timestamps           Take a GPU timestamp that opens a segment of work\n"
 	    "                                       when the work before it ended. Default: when the\n"
@@ -506,6 +511,8 @@ static constexpr Flag FLAGS[] = {
     {"--no-positioned-timestamps", &ConfigOptions::positioned_timestamps, false},
     {"--gpu-idle-submit", &ConfigOptions::gpu_idle_submit},
     {"--no-gpu-idle-submit", &ConfigOptions::gpu_idle_submit, false},
+    {"--deferred-readbacks", &ConfigOptions::deferred_readbacks},
+    {"--no-deferred-readbacks", &ConfigOptions::deferred_readbacks, false},
     {"--guest-thread-readbacks", &ConfigOptions::guest_thread_readbacks},
     {"--no-guest-thread-readbacks", &ConfigOptions::guest_thread_readbacks, false},
     {"--vulkan-recording-thread", &ConfigOptions::vulkan_recording_thread},

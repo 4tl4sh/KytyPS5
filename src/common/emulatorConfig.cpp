@@ -313,6 +313,10 @@ bool GpuIdleSubmitEnabled() {
 	return g_config->gpu_idle_submit;
 }
 
+bool DeferredReadbacksEnabled() {
+	return g_config->deferred_readbacks;
+}
+
 bool PositionedTimestampsEnabled() {
 	return g_config->positioned_timestamps;
 }

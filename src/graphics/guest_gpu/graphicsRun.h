@@ -55,6 +55,9 @@ public:
 	// Guest memory changed outside the command streams (an end-of-pipe label was stored): a
 	// stream suspended on a memory condition is retried now instead of at the next poll.
 	void NotifyMemoryWritten();
+	// The bytes a put-off packet of the queue waited for are written (CommandProcessor::PutOff):
+	// the queue goes first, and a running stream makes way for it at its next packet.
+	void NotifyReadback(uint32_t queue_id);
 
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
@@ -82,6 +85,10 @@ private:
 	bool              Process(Submission& submission);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
+	// GPU thread: whether a queue other than the running one has a stream that is not suspended.
+	[[nodiscard]] bool HasOtherWork();
+	// GPU thread: whether the running stream makes way for a put-off packet that can run now.
+	[[nodiscard]] bool MakesWay() const;
 
 	RenderContext&                                 m_renderer;
 	Common::Mutex                                  m_queue_mutex;
@@ -108,6 +115,12 @@ private:
 	std::atomic_uint64_t m_memory_writes {0};
 	std::atomic_bool     m_waiting_blocked {false};
 	std::binary_semaphore                          m_suspend_point_ready {1};
+	// The queues whose put-off packet can run again (NotifyReadback), a bit each; the queue whose
+	// submission runs, and whether that made way (GPU thread only).
+	static_assert(QueueCount <= 64u);
+	std::atomic_uint64_t m_readback_queues {0};
+	uint32_t             m_running_queue = 0;
+	bool                 m_made_way      = false;
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
@@ -118,6 +131,7 @@ private:
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;
+	friend struct GuestGpuTestAccess;
 };
 } // namespace Libs::Graphics
 

@@ -93,6 +93,7 @@ enum class StallKind : uint8_t {
 	Rewind,      // REWIND packet not yet valid.
 	Predication, // Occlusion-query results not ready.
 	Flip,        // The display buffer to render into is still being shown.
+	Readback,    // A packet needs bytes the GPU still writes, and another queue can run meanwhile.
 	Count
 };
 

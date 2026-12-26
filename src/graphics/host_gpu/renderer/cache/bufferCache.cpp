@@ -2026,6 +2026,34 @@ void BufferCache::ReadGpuDirtyBytes(std::span<const std::pair<uint64_t, uint64_t
 	ServeGuestReadbacks(requests);
 }
 
+uint64_t BufferCache::RequestGpuDirtyBytes(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	DrainPublished();
+	uint64_t tick = 0;
+	for (const auto& [vaddr, size]: ranges) {
+		if (size == 0 || !m_gpu_modified_ranges.Intersects(vaddr, size)) {
+			continue;
+		}
+		const auto end = vaddr + size;
+		// The downloads take hot pages (TouchHotPages marks a bounded number per call).
+		for (auto page = vaddr & ~(CACHING_PAGESIZE - 1u); page < end;
+		     page += MaxHotTouchPages * CACHING_PAGESIZE) {
+			TouchHotPages(page, std::min(end - page, MaxHotTouchPages * CACHING_PAGESIZE));
+		}
+		if (const auto submitted = SubmittedDownloadTick(vaddr, size); submitted != 0) {
+			tick = std::max(tick, submitted);
+			continue;
+		}
+		m_gpu_modified_ranges.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t last) {
+			for (auto page = begin & ~(CACHING_PAGESIZE - 1u); page < last;
+			     page += CACHING_PAGESIZE) {
+				m_pending_async.Add(page, CACHING_PAGESIZE);
+			}
+		});
+		tick = m_scheduler.CurrentTick();
+	}
+	return tick;
+}
+
 bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }

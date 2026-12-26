@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -566,6 +567,15 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_processing = true;
 			} else {
 				int selected_queue = -1;
+				// A put-off packet whose bytes are written goes first.
+				for (auto ready = gpu->m_readback_queues.exchange(0); ready != 0;
+				     ready &= ready - 1u) {
+					const auto id = static_cast<uint32_t>(std::countr_zero(ready));
+					if (!gpu->m_queues[id].empty()) {
+						gpu->m_queues[id].front().blocked = false;
+						gpu->m_next_queue                 = id;
+					}
+				}
 				for (uint32_t offset = 0; offset < QueueCount; offset++) {
 					const auto id = (gpu->m_next_queue + offset) % QueueCount;
 					if (!gpu->m_queues[id].empty() && !gpu->m_queues[id].front().blocked) {
@@ -642,7 +652,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (!complete) {
-			submission.blocked        = true;
+			submission.blocked        = !std::exchange(gpu->m_made_way, false);
 			submission.blocked_writes = writes;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
@@ -666,6 +676,23 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+void GuestGpu::NotifyReadback(uint32_t queue_id) {
+	m_readback_queues.fetch_or(uint64_t {1} << queue_id);
+	NotifyMemoryWritten();
+}
+
+bool GuestGpu::HasOtherWork() {
+	Common::LockGuard lock(m_queue_mutex);
+	// The running submission is not in its queue.
+	return std::ranges::any_of(
+	    m_queues, [](const auto& queue) { return !queue.empty() && !queue.front().blocked; });
+}
+
+bool GuestGpu::MakesWay() const {
+	return (m_readback_queues.load(std::memory_order_acquire) &
+	        ~(uint64_t {1} << m_running_queue)) != 0;
+}
+
 void GuestGpu::NotifyMemoryWritten() {
 	m_memory_writes.fetch_add(1);
 	if (m_waiting_blocked.load()) {
@@ -681,6 +708,7 @@ bool GuestGpu::Process(Submission& submission) {
 	m_renderer.NoteCommandOrderingPoint(submission.store_epoch);
 	cp.SetStoreEpoch(submission.store_epoch);
 
+	m_running_queue = submission.queue_id;
 	cp.BufferInit();
 	bool complete = true;
 	const bool commands = submission.type == SubmissionType::Commands;
@@ -705,7 +733,8 @@ bool GuestGpu::Process(Submission& submission) {
 		case SubmissionType::Commands:
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
-			if (submission.execution.MadeProgress()) {
+			// A stream that makes way goes on in the same command buffer.
+			if (submission.execution.MadeProgress() && !m_made_way) {
 				const Common::GpuTiming::SyncScope sync_reason(
 				    Common::GpuTiming::SyncReason::QueueSlice);
 				cp.BufferFlush();
@@ -1052,6 +1081,9 @@ bool CommandProcessor::LookaheadWaitPasses(uint64_t address, uint32_t size, uint
 void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain) {
 	EXIT_IF(g_current_execution == nullptr);
 	EXIT_IF(!g_current_execution->m_next_buffer.empty());
+	if (PutOffRead(commands.data(), commands.size_bytes())) {
+		return;
+	}
 	// Recorded GPU work may have written the commands: games generate command buffers with
 	// compute shaders and call them after that work.
 	// A scan that passed this call earlier read other commands: the stream plans again inside.
@@ -1069,6 +1101,52 @@ void CommandProcessor::SuspendPm4(Common::GpuTiming::StallKind kind) {
 	g_current_execution->m_suspended = true;
 }
 
+bool CommandProcessor::CanPutOff() const {
+	return m_deferred_readbacks && g_current_execution != nullptr && g_gpu_state != nullptr &&
+	       m_put_offs < MaxPutOffs && g_gpu_state->HasOtherWork();
+}
+
+bool CommandProcessor::StillPutOff() {
+	if (m_put_offs == 0 || GetScheduler().IsFree(m_put_off_tick) || g_gpu_state == nullptr ||
+	    !g_gpu_state->HasOtherWork()) {
+		return false;
+	}
+	SuspendPm4(Common::GpuTiming::StallKind::Readback);
+	return true;
+}
+
+void CommandProcessor::PutOff(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	const Common::GpuTiming::SyncScope sync_reason(Common::GpuTiming::SyncReason::WalkRead);
+	auto&                              scheduler = GetScheduler();
+	m_put_offs++;
+	m_put_off_tick = m_renderer.GetBufferCache().RequestGpuDirtyBytes(ranges);
+	if (m_put_off_tick != 0) {
+		// Behind the publication of the bytes.
+		scheduler.DeferPriorityOperation(
+		    [gpu = g_gpu_state, queue = g_gpu_state->m_running_queue] {
+			    gpu->NotifyReadback(queue);
+		    },
+		    GuestWrites::None(), PriorityKind::Signal);
+		scheduler.Flush();
+	} else {
+		g_gpu_state->NotifyReadback(g_gpu_state->m_running_queue);
+	}
+	SuspendPm4(Common::GpuTiming::StallKind::Readback);
+}
+
+bool CommandProcessor::PutOffRead(const volatile void* address, uint64_t size) {
+	if (StillPutOff()) {
+		return true;
+	}
+	const std::pair<uint64_t, uint64_t> range {reinterpret_cast<uint64_t>(address), size};
+	if (!m_deferred_readbacks || !LibKernel::Memory::HasGpuDirtyBytes(range.first, size) ||
+	    !CanPutOff()) {
+		return false;
+	}
+	PutOff(std::span {&range, 1u});
+	return true;
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	while (!execution.m_buffer_stack.empty()) {
@@ -1076,6 +1154,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		m_renderer.GetBufferCache().NoteCommandBoundary();
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
+			if (execution.m_made_progress && g_gpu_state->MakesWay()) {
+				g_gpu_state->m_made_way = true;
+				execution.m_suspended   = true;
+				return;
+			}
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
@@ -1147,6 +1230,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (execution.m_suspended) {
 			return;
 		}
+		m_put_offs = 0;
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
 		if (!execution.m_next_buffer.empty()) {
@@ -1587,10 +1671,18 @@ void CommandProcessor::SettleIndirectDrawState(bool registers, bool num_instance
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	if (StillPutOff()) {
+		return;
+	}
 	SubmitForIdleGpu();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	m_missing_reads.clear();
 	m_renderer.GetRenderExecutor().DispatchDirect(CurrentBuffer(), thread_group_x, thread_group_y,
-	                                              thread_group_z, mode, IsAsyncComputeQueue());
+	                                              thread_group_z, mode, IsAsyncComputeQueue(),
+	                                              CanPutOff() ? &m_missing_reads : nullptr);
+	if (!m_missing_reads.empty()) {
+		PutOff(m_missing_reads);
+	}
 }
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
@@ -1603,6 +1695,10 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// Thread dimensions are converted to workgroups on the host, so the arguments are read
 		// here, after the work recorded before this packet.
+		if (PutOffRead(reinterpret_cast<const void*>(args_addr),
+		               sizeof(vk::DispatchIndirectCommand))) {
+			return;
+		}
 		// Settled, the backing holds them; the guest mapping of the page may still fault on
 		// other GPU-written bytes.
 		SettleMemoryRead(reinterpret_cast<const void*>(args_addr),
@@ -1614,10 +1710,18 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}
+	if (StillPutOff()) {
+		return;
+	}
 	SubmitForIdleGpu();
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	m_missing_reads.clear();
 	m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
-	                                                IsAsyncComputeQueue());
+	                                                IsAsyncComputeQueue(),
+	                                                CanPutOff() ? &m_missing_reads : nullptr);
+	if (!m_missing_reads.empty()) {
+		PutOff(m_missing_reads);
+	}
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {

@@ -146,6 +146,12 @@ public:
 	// Bytes outside the dirty intervals are neither read back nor looked up as buffers. All
 	// intervals share one wait for the GPU.
 	void ReadGpuDirtyBytes(std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	// Asks for the GPU-dirty bytes of the ranges without waiting: their pages are downloaded with
+	// the submission of the current tick, or are on their way with an earlier one. Returns the
+	// tick after which they are published, as far as nothing writes them again; 0 when the ranges
+	// hold no GPU-dirty bytes. The caller submits the current tick.
+	[[nodiscard]] uint64_t
+	RequestGpuDirtyBytes(std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	// Advances whenever a GPU write of guest memory is recorded.
 	[[nodiscard]] uint64_t GpuWriteSequence() const noexcept { return m_gpu_write_sequence; }
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);

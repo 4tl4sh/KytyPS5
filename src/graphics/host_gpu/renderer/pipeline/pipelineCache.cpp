@@ -157,13 +157,6 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	Log::WriteToConsoleAndLog(message);
 }
 
-bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
-	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
-	// Image synchronization belongs to formatted buffer bindings, not these reads.
-	return !values.empty() &&
-	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
-}
-
 // The guest memory the walk reads on the GPU thread, synchronized with recorded GPU writes like
 // the specialization reader's TryReadBufferBacking.
 struct GuestScalarMemory {
@@ -179,6 +172,23 @@ struct GuestScalarMemory {
 	static uint64_t GpuWriteSequence() { return Libs::LibKernel::Memory::GpuWriteSequence(); }
 };
 using GuestScalarReadCache = ScalarReadCache<GuestScalarMemory>;
+
+bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
+	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
+	// Image synchronization belongs to formatted buffer bindings, not these reads.
+	if (values.empty()) {
+		return false;
+	}
+	if (auto* cache = static_cast<GuestScalarReadCache*>(userdata);
+	    cache != nullptr && cache->Deferring()) {
+		if (GuestScalarMemory::HasGpuDirtyBytes(address, values.size_bytes())) {
+			cache->NoteDeferred(address, values.size_bytes());
+		}
+		return GuestScalarMemory::Read(address, values.data(), values.size_bytes());
+	}
+	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(),
+	                                                     values.size_bytes());
+}
 
 // Out of line: the cache is several KiB, and a frame that size costs every cached read a stack
 // probe.
@@ -1084,6 +1094,30 @@ struct PipelineCache::ProgramCache {
 		if (created_code->Find(id) != nullptr) counts[1]++;
 	}
 
+	// Whether a walk of a program that read GPU-written bytes before would read any that
+	// recorded GPU work still writes: appended to missing_reads, with the ranges the program's
+	// last walks read. The walk goes on past such a read with old bytes, so its results are
+	// dropped, and like a helper's (ResourceLookahead) it reports no failure.
+	bool MissingReads(SourceEntry& cached, const ShaderRecompiler::IR::SrtRuntime& runtime,
+	                  GuestScalarReadCache& read_cache) {
+		auto walk        = runtime;
+		walk.speculative = true;
+		read_cache.Defer(missing_reads);
+		(void)ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, walk,
+		                                                 cached.resources, cached.specialization);
+		read_cache.Defer(nullptr);
+		if (missing_reads->empty()) {
+			return false;
+		}
+		auto known = std::exchange(cached.walk_read_backs, *missing_reads);
+		for (const auto& range: known) {
+			if (GuestScalarMemory::HasGpuDirtyBytes(range.first, range.second)) {
+				missing_reads->push_back(range);
+			}
+		}
+		return true;
+	}
+
 	template <typename InputInfo>
 	ShaderProgram Get(const ShaderParams& params, InputInfo& input_info,
 	                  ShaderRecompiler::IR::PushData::Window& push_data) {
@@ -1160,6 +1194,10 @@ struct PipelineCache::ProgramCache {
 					PublishLookahead(stage, params, cached);
 					adopted =
 					    lookahead_command != nullptr && AdoptLookahead(cached, params, input_info);
+				}
+				if (!adopted && missing_reads != nullptr && !cached.walk_read_backs.empty() &&
+				    MissingReads(cached, runtime, read_cache)) {
+					return {};
 				}
 				bool materialized = adopted;
 				if (!adopted) {
@@ -1514,6 +1552,8 @@ struct PipelineCache::ProgramCache {
 	const void*                                   lookahead_stream      = nullptr;
 	const void*                                   lookahead_command     = nullptr;
 	uint32_t                                      next_lookahead_helper = 0;
+	// GetComputeProgram's `missing` during the call.
+	std::vector<ScalarReadRange>*                 missing_reads = nullptr;
 	std::chrono::steady_clock::time_point         next_lookahead_report {};
 	// Programs translated ahead of their first use (StartPreparation); null without.
 	std::unique_ptr<Preparation> preparation;
@@ -3658,14 +3698,18 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 }
 
-ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
-                                               ShaderComputeInputInfo&      input_info) {
+ShaderProgram
+PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo&                regs,
+                                 ShaderComputeInputInfo&                     input_info,
+                                 std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
 	const auto        params      = PrepareProgram(regs, input_info);
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
-	const auto program = m_program_cache->Get(params, input_info, push_data);
+	m_program_cache->missing_reads = missing;
+	const auto program             = m_program_cache->Get(params, input_info, push_data);
+	m_program_cache->missing_reads = nullptr;
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(input_info.stage.program != nullptr && input_info.async_compute &&
 	                     input_info.stage.program->info.reads_queue_id);

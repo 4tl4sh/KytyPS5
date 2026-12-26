@@ -174,6 +174,19 @@ private:
 	// The packet being executed.
 	[[nodiscard]] static const uint32_t* CurrentPacket();
 	void SuspendPm4(Common::GpuTiming::StallKind kind);
+	// A packet that needs bytes recorded GPU work still writes waits for the GPU, which then has
+	// nothing to run. When another guest queue can run, the packet is put off instead: the bytes
+	// are asked for, the stream is suspended as at a WAIT_REG_MEM, and the packet runs again once
+	// they are written. The guest orders its queues itself, so they may run in any order here. A
+	// packet is put off before it recorded anything, and a bounded number of times: other work may
+	// write the bytes again.
+	[[nodiscard]] bool CanPutOff() const;
+	// Whether the packet, put off before, still has to wait for its bytes and is put off again.
+	[[nodiscard]] bool StillPutOff();
+	void               PutOff(std::span<const std::pair<uint64_t, uint64_t>> ranges);
+	// PutOff for one range a packet reads itself; false when it reads no such bytes or cannot be
+	// put off.
+	[[nodiscard]] bool                   PutOffRead(const volatile void* address, uint64_t size);
 	void                CountDraw();
 	void                                 SubmitForIdleGpu();
 	uint32_t            NumInstances();
@@ -230,6 +243,7 @@ private:
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
 	const bool     m_gpu_idle_submit             = Config::GpuIdleSubmitEnabled();
 	const bool     m_positioned_timestamps       = Config::PositionedTimestampsEnabled();
+	const bool     m_deferred_readbacks          = Config::DeferredReadbacksEnabled();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
@@ -245,6 +259,11 @@ private:
 		       m_lookahead_stop >= commands.data() &&
 		       m_lookahead_stop < commands.data() + commands.size();
 	}
+	// The packet being put off (PutOff): how often it was, and the tick its bytes come with.
+	static constexpr uint32_t                  MaxPutOffs     = 4;
+	uint32_t                                   m_put_offs     = 0;
+	uint64_t                                   m_put_off_tick = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> m_missing_reads;
 	uint64_t        m_store_epoch      = 0;
 	// See SetLookaheadQueue; and the commands the scan may still plan in those submissions.
 	std::span<const std::span<const uint32_t>> m_lookahead_queued;

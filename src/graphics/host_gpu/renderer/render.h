@@ -323,9 +323,13 @@ public:
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
 	void DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
-	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
+	                    uint32_t thread_group_z, uint32_t mode, bool async_compute,
+	                    std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
+	// With `missing`, a dispatch that needs bytes recorded GPU work still writes records nothing
+	// and appends their ranges (PipelineCache::GetComputeProgram).
 	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
-	                      bool async_compute);
+	                      bool                                        async_compute,
+	                      std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
