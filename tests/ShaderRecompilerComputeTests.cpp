@@ -376,7 +376,8 @@ struct BufferCacheTestAccess {
 
 // Counts the vkCmdPipelineBarrier and vkCmdCopyBuffer calls recorded while it
 // lives, and the barriers whose only destination stage is indirect argument
-// reads, and keeps the last vertex buffer bindings.
+// reads, and keeps the buffer barriers (with the last one's destination stages)
+// and the last vertex buffer bindings.
 struct RecordedCommandCounter {
   struct VertexBuffers {
     std::vector<VkBuffer> buffers;
@@ -385,6 +386,8 @@ struct RecordedCommandCounter {
   };
   static inline uint32_t barriers = 0;
   static inline uint32_t indirect_barriers = 0;
+  static inline std::vector<VkBufferMemoryBarrier> buffer_barriers;
+  static inline VkPipelineStageFlags buffer_barrier_stages = 0;
   static inline uint32_t copies = 0;
   static inline uint32_t image_copies = 0;
   static inline VertexBuffers vertex_buffers;
@@ -396,6 +399,8 @@ struct RecordedCommandCounter {
   RecordedCommandCounter() {
     auto &dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
     barriers = indirect_barriers = copies = image_copies = 0;
+    buffer_barriers.clear();
+    buffer_barrier_stages = 0;
     vertex_buffers = {};
     bind_vertex_buffers = std::exchange(
         dispatcher.vkCmdBindVertexBuffers2,
@@ -413,6 +418,12 @@ struct RecordedCommandCounter {
           ++barriers;
           indirect_barriers += std::get<2>(std::tie(args...)) ==
                                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+          const auto arguments = std::tie(args...);
+          if (const auto count = std::get<6>(arguments); count != 0) {
+            const VkBufferMemoryBarrier *first = std::get<7>(arguments);
+            buffer_barriers.insert(buffer_barriers.end(), first, first + count);
+            buffer_barrier_stages = std::get<2>(arguments);
+          }
           pipeline_barrier(args...);
         });
     copy_image = std::exchange(dispatcher.vkCmdCopyImage, [](auto... args) {
@@ -39856,6 +39867,40 @@ public:
             "input");
     DestroyBuffer(&scratch_output);
     DestroyBuffer(&scratch_input);
+    // An in-place transform follows the copy that filled the buffer, and any
+    // stage may read its result.
+    auto in_place =
+        CreateHostBuffer(name, 8, AllFlags, {0x00020001u, 0x00040003u});
+    {
+      const RecordedCommandCounter recorded;
+      tile_manager.TransformColor(TileManager::Result{in_place.buffer, 0, 8},
+                                  TileManager::Result{in_place.buffer, 0, 8},
+                                  ColorTransform::SwapBgra16, true);
+      const auto &transform_barriers = RecordedCommandCounter::buffer_barriers;
+      Require(name, "in-place transform barriers",
+              transform_barriers.size() == 3 &&
+                  (transform_barriers[1].dstAccessMask &
+                   VK_ACCESS_SHADER_WRITE_BIT) != 0 &&
+                  (transform_barriers[1].srcAccessMask &
+                   VK_ACCESS_MEMORY_WRITE_BIT) != 0 &&
+                  (transform_barriers[2].dstAccessMask &
+                   VK_ACCESS_SHADER_READ_BIT) != 0 &&
+                  (transform_barriers[2].dstAccessMask &
+                   VK_ACCESS_TRANSFER_READ_BIT) != 0 &&
+                  RecordedCommandCounter::buffer_barrier_stages ==
+                      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+              "a transform did not wait for the write before it or left its "
+              "result invisible to shaders");
+    }
+    host_barrier(in_place.buffer, in_place.size,
+                 vk::PipelineStageFlagBits::eComputeShader,
+                 vk::AccessFlagBits::eShaderWrite);
+    scheduler.Finish();
+    Require(name, "in-place transform contents",
+            ReadBuffer(name, in_place, 2) ==
+                std::vector<u32>{0x00020003u, 0x00040001u},
+            "the in-place transform wrote other texels");
+    DestroyBuffer(&in_place);
     // Detile leaves row, slice and level padding unwritten; uploads read only
     // the copy regions, so padding compares as zero.
     const auto keep_copied_bytes = [&](std::vector<uint8_t> *linear,
