@@ -370,8 +370,12 @@ PipelineListContents PipelineList::Merge(std::span<const PipelineListContents> i
 		    pipelines, pipeline_slots, input.pipelines, [](const auto& e) { return e.Key(); },
 		    [&](size_t i) { return input.PipelineSources(i); }, pipeline_index);
 	}
+	// The build order: a list is built from its front while the game already runs, so what most
+	// inputs needed goes first and what a single input held goes last.
 	const auto order = [](std::vector<Slot>& slots) {
-		std::ranges::stable_sort(slots, {}, &Slot::position);
+		std::ranges::stable_sort(slots, [](const Slot& a, const Slot& b) {
+			return a.sources != b.sources ? a.sources > b.sources : a.position < b.position;
+		});
 	};
 	order(compute_slots);
 	order(stage_slots);

@@ -115,8 +115,8 @@ public:
 	                                          const PipelineManifest* pipelines,
 	                                          const std::string&      game_version = {});
 	// One list of the entries of `inputs` (all of one title): each entry once, its sources
-	// summed, in the first-seen order of the inputs combined. The game version is the inputs' if
-	// they agree, else empty.
+	// summed. The entries most inputs held come first, those of equal counts in the first-seen
+	// order of the inputs combined. The game version is the inputs' if they agree, else empty.
 	static PipelineListContents Merge(std::span<const PipelineListContents> inputs);
 	// Drops the entries fewer than `min_sources` inputs held, then the pipelines whose stages are
 	// gone and the stages no pipeline uses.
@@ -127,7 +127,7 @@ public:
 
 // The position of the `index`th of `count` entries, scaled to [0, 2^32): entries of lists of
 // different lengths that a session first needed at about the same time get about the same
-// position (lists and manifests keep first-seen order).
+// position (manifests keep first-seen order; a merged list starts with what most inputs needed).
 constexpr uint64_t FirstSeenPosition(size_t index, size_t count) {
 	return count == 0 ? 0 : (static_cast<uint64_t>(index) << 32u) / count;
 }

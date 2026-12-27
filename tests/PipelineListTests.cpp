@@ -925,14 +925,40 @@ void TestListMerge() {
   Check(merged.compute.size() == 3 && merged.stages.size() == 3 &&
             merged.pipelines.size() == 3,
         "every entry is kept once");
-  Check(merged.compute[0].sources == 2 && merged.compute[1].sources == 1 &&
-            merged.compute[2].sources == 2,
-        "compute entries count their inputs, in first-seen order");
-  Check(merged.PipelineSources(0) == 2 && merged.PipelineSources(1) == 1 &&
-            merged.PipelineSources(2) == 2 && merged.StageSources(2) == 2,
-        "pipelines and stages count their inputs");
-  Check(merged.compute[1].record.push_data.begin == 9,
-        "an entry first seen early in its input sorts early");
+  Check(merged.compute[0].sources == 2 && merged.compute[1].sources == 2 &&
+            merged.compute[2].sources == 1 &&
+            merged.compute[2].record.push_data.begin == 9,
+        "compute entries count their inputs, the most seen first");
+  Check(merged.PipelineSources(0) == 2 && merged.PipelineSources(1) == 2 &&
+            merged.PipelineSources(2) == 1 && merged.StageSources(2) == 2,
+        "pipelines and stages count their inputs, the most seen first");
+  Check(PipelineList::ComputeKey(merged.compute[0]) ==
+                PipelineList::ComputeKey(a.compute[0]) &&
+            PipelineList::ComputeKey(merged.compute[1]) ==
+                PipelineList::ComputeKey(a.compute[1]),
+        "entries of equal counts keep their first-seen order");
+
+  // Equal counts: an entry first seen early in its input sorts early.
+  PipelineListContents early;
+  early.title_id = "PPSA00001";
+  early.compute = {extra};
+  inputs = {a, early};
+  merged = PipelineList::Merge(inputs);
+  Check(merged.compute.size() == 3 &&
+            merged.compute[1].record.push_data.begin == 9,
+        "entries of equal counts sort by their earliest first-seen position");
+  // The order is in the file: merging a merged list alone keeps it, and an old
+  // list in first-seen order gets it.
+  inputs = {a};
+  inputs[0].compute[1].sources = 7;
+  inputs[0].pipeline_sources = {1, 5, 1};
+  merged = PipelineList::Merge(inputs);
+  Check(merged.compute[0].sources == 7 && merged.PipelineSources(0) == 5 &&
+            merged.pipelines[0].Key() == a.pipelines[1].Key(),
+        "a single list is put into the order of its counts");
+  inputs = {merged};
+  Check(PipelineList::Merge(inputs).compute[0].sources == 7,
+        "a sorted list keeps its order");
 
   // A list counts an entry once however often it repeats it.
   inputs = {a, a};

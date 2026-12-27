@@ -331,8 +331,9 @@ static void PrintUsage() {
 	    "                                       Without a game: merge pipeline lists and the\n"
 	    "                                       manifests of pipeline cache folders into one\n"
 	    "                                       list, keeping each entry once with the number of\n"
-	    "                                       inputs that held it; --min-sources drops the\n"
-	    "                                       entries fewer inputs held. Must come first.\n");
+	    "                                       inputs that held it, the most held first;\n"
+	    "                                       --min-sources drops the entries fewer inputs\n"
+	    "                                       held. Must come first.\n");
 	::printf("  --serialize-dispatches               Order every guest compute dispatch after the\n"
 	         "                                       previous one, also where the guest sends no\n"
 	         "                                       flush between them.\n");
