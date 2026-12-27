@@ -149,21 +149,36 @@ void TestExpedite() {
 		return uint64_t {0x44};
 	});
 	std::thread::id ran_on;
-	const auto      queued = queue.Enqueue([&] {
-        ran_on = std::this_thread::get_id();
+	bool            expedited = false;
+	const auto      queued    = queue.Enqueue([&] {
+        ran_on    = std::this_thread::get_id();
+        expedited = PipelineCompileQueue::RunsExpedited();
         return uint64_t {0x55};
     });
 	started.Wait();
-	queue.Expedite(queued);
+	using Expedited         = PipelineCompileQueue::Expedited;
+	constexpr auto LongWait = std::chrono::milliseconds {60'000};
+	Check(queue.Expedite(queued, LongWait) == Expedited::Ran,
+	      "expediting a queued job reports that the caller ran it");
 	Check(ran_on == caller, "a job that has not started runs on the expediting thread");
+	Check(expedited && !PipelineCompileQueue::RunsExpedited(),
+	      "only the expedited job itself sees that it is expedited");
+	Check(queue.Expedite(queued, LongWait) == Expedited::Nothing,
+	      "expediting a finished job reports nothing");
+	Check(queue.Expedite(running, std::chrono::milliseconds {1}) == Expedited::TimedOut,
+	      "expediting a running job reports that it gave up waiting");
 	std::vector<PipelineCompileQueue::Completion> completed;
 	queue.TakeCompleted(completed);
 	Check(completed.size() == 1 && completed[0].ticket == queued && completed[0].handle == 0x55,
 	      "an expedited job's result is available when Expedite returns");
 	Check(queue.Outstanding() == 1, "the running job is still outstanding");
 
-	std::thread releaser([&] { release.Release(); });
-	queue.Expedite(running);
+	std::thread releaser([&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds {50});
+		release.Release();
+	});
+	Check(queue.Expedite(running, LongWait) == Expedited::Waited,
+	      "expediting a running job reports that the caller waited");
 	releaser.join();
 	completed.clear();
 	queue.TakeCompleted(completed);
@@ -171,8 +186,17 @@ void TestExpedite() {
 	      "expediting a running job waits for its result");
 
 	queue.Expedite(running);
-	queue.Expedite(0x1234);
+	Check(queue.Expedite(0x1234, LongWait) == Expedited::Nothing,
+	      "expediting an unknown ticket reports nothing");
 	Check(queue.Outstanding() == 0, "expediting a collected or unknown ticket does nothing");
+
+	bool on_worker = true;
+	queue.Enqueue([&] {
+		on_worker = PipelineCompileQueue::RunsExpedited();
+		return uint64_t {0};
+	});
+	queue.WaitIdle();
+	Check(!on_worker, "a worker's job is not expedited");
 	queue.Stop();
 	Check(discarded.empty(), "collected results are not discarded");
 }

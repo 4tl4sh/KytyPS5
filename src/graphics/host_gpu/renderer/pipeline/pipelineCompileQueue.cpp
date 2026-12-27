@@ -10,6 +10,14 @@
 
 namespace Libs::Graphics {
 
+namespace {
+thread_local bool g_runs_expedited = false;
+} // namespace
+
+bool PipelineCompileQueue::RunsExpedited() {
+	return g_runs_expedited;
+}
+
 PipelineCompileQueue::PipelineCompileQueue(uint32_t thread_count, Discard discard)
     : PipelineCompileQueue(thread_count, std::move(discard), Options {}) {}
 
@@ -80,7 +88,8 @@ void PipelineCompileQueue::Expedite(uint64_t ticket) {
 	(void)Expedite(ticket, std::chrono::milliseconds::max());
 }
 
-bool PipelineCompileQueue::Expedite(uint64_t ticket, std::chrono::milliseconds max_wait) {
+PipelineCompileQueue::Expedited PipelineCompileQueue::Expedite(uint64_t                  ticket,
+                                                               std::chrono::milliseconds max_wait) {
 	auto&            state = *m_state;
 	std::unique_lock lock(state.mutex);
 	const auto       order = state.job_orders.find(ticket);
@@ -88,11 +97,15 @@ bool PipelineCompileQueue::Expedite(uint64_t ticket, std::chrono::milliseconds m
 		const auto finished = [&] {
 			return std::ranges::find(state.running_tickets, ticket) == state.running_tickets.end();
 		};
+		if (finished()) {
+			return Expedited::Nothing;
+		}
 		if (max_wait == std::chrono::milliseconds::max()) {
 			state.job_finished.wait(lock, finished);
-			return true;
+			return Expedited::Waited;
 		}
-		return state.job_finished.wait_for(lock, max_wait, finished);
+		return state.job_finished.wait_for(lock, max_wait, finished) ? Expedited::Waited
+		                                                             : Expedited::TimedOut;
 	}
 	const auto queued = state.jobs.find({order->second, ticket});
 	EXIT_IF(queued == state.jobs.end());
@@ -101,13 +114,15 @@ bool PipelineCompileQueue::Expedite(uint64_t ticket, std::chrono::milliseconds m
 	state.job_orders.erase(order);
 	state.running_tickets.push_back(ticket);
 	lock.unlock();
+	const bool outer  = std::exchange(g_runs_expedited, true);
 	const auto handle = job();
+	g_runs_expedited  = outer;
 	job               = Job {};
 	lock.lock();
 	Finish(state, ticket, handle);
 	lock.unlock();
 	state.job_finished.notify_all();
-	return true;
+	return Expedited::Ran;
 }
 
 void PipelineCompileQueue::SetActiveThreads(uint32_t count) {

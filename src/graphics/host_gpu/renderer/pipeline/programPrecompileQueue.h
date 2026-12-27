@@ -155,7 +155,8 @@ private:
 // Vulkan-free so that the scheduling can be tested without a device.
 class ProgramPrecompileQueue {
 public:
-	using Job = Common::UniqueFunction<void>;
+	using Job       = Common::UniqueFunction<void>;
+	using Expedited = PipelineCompileQueue::Expedited;
 
 	explicit ProgramPrecompileQueue(uint32_t thread_count, bool low_priority = false)
 	    : m_queue(thread_count, [](uint64_t) {}, {.low_priority = low_priority}) {}
@@ -206,20 +207,20 @@ public:
 	// started, waits for it if it is running. Returns at once for a key without a job.
 	void Expedite(uint64_t key) { (void)Expedite(key, std::chrono::milliseconds::max()); }
 	// Like Expedite, but waits at most `max_wait` for a running job (a driver may never finish
-	// a build). Returns whether the job has finished.
-	bool Expedite(uint64_t key, std::chrono::milliseconds max_wait) {
+	// a build). Returns what the calling thread did; the job has finished unless it TimedOut.
+	Expedited Expedite(uint64_t key, std::chrono::milliseconds max_wait) {
 		uint64_t ticket = 0;
 		{
 			std::lock_guard lock(m_mutex);
 			const auto      entry = m_tickets.find(key);
 			if (m_stopped || entry == m_tickets.end() || entry->second == 0) {
-				return true;
+				return Expedited::Nothing;
 			}
 			ticket = entry->second;
 		}
-		const bool finished = m_queue.Expedite(ticket, max_wait);
+		const auto expedited = m_queue.Expedite(ticket, max_wait);
 		Collect();
-		return finished;
+		return expedited;
 	}
 
 	// Gives up on the running job of a program (see PipelineCompileQueue::Abandon): it counts

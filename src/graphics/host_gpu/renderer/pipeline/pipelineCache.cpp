@@ -2395,6 +2395,28 @@ void PipelineCache::EnqueuePrecompileJob(uint64_t key, std::string label, Precom
 	}
 }
 
+void PipelineCache::ExpeditePrecompile(uint64_t key, uint64_t shader_hash) {
+	using Expedited    = ProgramPrecompileQueue::Expedited;
+	const auto start   = std::chrono::steady_clock::now();
+	const auto result  = m_precompile_queue->Expedite(key, PrecompileExpediteWait);
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	if (result == Expedited::Nothing) {
+		return;
+	}
+	auto& stops = result == Expedited::Ran ? m_expedited_ran : m_expedited_waited;
+	stops.count++;
+	stops.time += elapsed;
+	// Not only the driver's build (mode=expedited): the translation before it, or the wait.
+	LOGF("PipelineTrace: first use of CS=%016" PRIx64 " %s its queued build ms=%.1f\n", shader_hash,
+	     result == Expedited::Ran ? "ran" : "waited for",
+	     std::chrono::duration<double, std::milli>(elapsed).count());
+	if (result == Expedited::TimedOut) {
+		PipelineCacheLog("PipelineCache: the precompile of CS program {:016x} still runs after "
+		                 "{} s; building it here",
+		                 key, PrecompileExpediteWait.count());
+	}
+}
+
 void PipelineCache::CheckPrecompileTimeouts() {
 	const auto                                          now = std::chrono::steady_clock::now();
 	std::vector<std::pair<uint64_t, RunningPrecompile>> expired;
@@ -3140,6 +3162,15 @@ void PipelineCache::LogCoverage() {
 		                 "sessions or the list)",
 		                 m_graphics_from_cache, m_graphics_from_previous, m_graphics_compiled,
 		                 m_graphics_predicted, m_graphics_recorded);
+	}
+	if (m_expedited_ran.count + m_expedited_waited.count != 0) {
+		const auto ms = [](const Stops& stops) {
+			return std::chrono::duration_cast<std::chrono::milliseconds>(stops.time).count();
+		};
+		PipelineCacheLog("Compute builds the game stopped for although they were queued in the "
+		                 "background: {} run at their first use ({} ms), {} waited for ({} ms)",
+		                 m_expedited_ran.count, ms(m_expedited_ran), m_expedited_waited.count,
+		                 ms(m_expedited_waited));
 	}
 	if (programs.preparation != nullptr) {
 		const auto counts = GetProgramPreparationCounts();
@@ -4033,28 +4064,28 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
-	// A recorded program whose precompile has not finished: build it here, or wait for the
-	// worker building it, rather than compiling it twice; the build below then hits the driver
-	// cache. A background rebuild's builds are not waited for: the loaded cache serves meanwhile.
-	if (m_precompile_queue != nullptr && !m_rebuild.Running() && compute_program.record_key != 0 &&
-	    !m_precompile_queue->Expedite(compute_program.record_key, PrecompileExpediteWait)) {
-		PipelineCacheLog("PipelineCache: the precompile of CS program {:016x} still runs after "
-		                 "{} s; building it here",
-		                 compute_program.record_key, PrecompileExpediteWait.count());
-	}
-	// A program whose optimized build ran past the precompile budget is never built optimized:
-	// the driver may not finish that build at all.
-	const bool optimized_hangs   = compute_program.record_key != 0 &&
-	                               m_precompile_attempts != nullptr &&
-	                               m_precompile_attempts->TimedOut(compute_program.record_key);
 	auto       cached            = std::make_unique<Pipeline>();
 	bool       from_driver_cache = false;
 	bool       from_previous     = false;
 	const auto target            = CurrentBuildTarget();
 	auto       job               = [&] {
+		// Covers the precompile build that is run or waited for: the caller stands still for it.
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
+		// A recorded program whose precompile has not finished: build it here, or wait for the
+		// worker building it, rather than compiling it twice; the build below then hits the
+		// driver cache. A background rebuild's builds are not waited for: the loaded cache serves
+		// meanwhile.
+		if (m_precompile_queue != nullptr && !m_rebuild.Running() &&
+		    compute_program.record_key != 0) {
+			ExpeditePrecompile(compute_program.record_key, input_info.stage.program->shader_hash);
+		}
+		// A program whose optimized build ran past the precompile budget is never built
+		// optimized: the driver may not finish that build at all.
+		const bool optimized_hangs = compute_program.record_key != 0 &&
+		                             m_precompile_attempts != nullptr &&
+		                             m_precompile_attempts->TimedOut(compute_program.record_key);
 		return CreatePipelineInternal(
 		    m_graphics, *cached, input_info, compute_program.module, target.cache,
 		    optimized_hangs        ? PipelineBuildMode::Unoptimized

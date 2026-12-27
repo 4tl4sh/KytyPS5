@@ -1165,6 +1165,13 @@ struct PipelineCacheTestAccess {
     return cache.m_driver_history;
   }
 
+  // Queued precompile builds first uses ran themselves, and those they waited
+  // for.
+  static std::pair<uint64_t, uint64_t>
+  ExpeditedStops(const PipelineCache &cache) {
+    return {cache.m_expedited_ran.count, cache.m_expedited_waited.count};
+  }
+
   static uint64_t ComputeFromPrevious(const PipelineCache &cache) {
     return cache.m_compute_from_previous;
   }
@@ -73120,6 +73127,12 @@ void CheckComputePrecompile(VulkanHarness &vulkan) {
         name, "expedited precompile",
         PipelineCacheTestAccess::PrecompilesFinished(cache) == 1,
         "the pipeline lookup did not run the queued precompile of its program");
+    // The first use is a stop, counted once; the next one is none.
+    (void)cache.GetComputePipeline(input);
+    Require(name, "expedited stop",
+            PipelineCacheTestAccess::ExpeditedStops(cache) ==
+                std::pair<uint64_t, uint64_t>{1, 0},
+            "the queued build a first use ran was not counted as its stop");
     if (probes) {
       Require(
           name, "expedited hit",

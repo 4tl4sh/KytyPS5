@@ -431,6 +431,9 @@ static PipelineCompileQueue::Job CreatePipelineHandle(
 	}
 	const bool precompile =
 	    mode == PipelineBuildMode::Precompile || mode == PipelineBuildMode::RebuildStale;
+	// The renderer runs a queued precompile build itself when it needs the pipeline: the log tells
+	// this stop from the builds of the background threads.
+	const bool expedited = precompile && PipelineCompileQueue::RunsExpedited();
 	if (mode == PipelineBuildMode::Unoptimized) {
 		result = BuildPipeline(device, nullptr, *inputs,
 		                       vk::PipelineCreateFlagBits::eDisableOptimization, "unoptimized-only",
@@ -468,10 +471,12 @@ static PipelineCompileQueue::Job CreatePipelineHandle(
 	}
 	// Probed in every other mode: a hit is the whole build, and the outcome is reported.
 	if (driver_cache != nullptr && graphics.pipeline_creation_cache_control_enabled) {
-		result =
-		    BuildPipeline(device, driver_cache, *inputs,
-		                  vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired,
-		                  precompile ? "precompile-cached" : "optimized-cached", pipeline.pipeline);
+		result = BuildPipeline(device, driver_cache, *inputs,
+		                       vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired,
+		                       expedited    ? "expedited-cached"
+		                       : precompile ? "precompile-cached"
+		                                    : "optimized-cached",
+		                       pipeline.pipeline);
 		if (result == vk::Result::eSuccess) {
 			EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 			if (from_driver_cache != nullptr) {
@@ -495,9 +500,9 @@ static PipelineCompileQueue::Job CreatePipelineHandle(
 		return {};
 	}
 	if (mode == PipelineBuildMode::Optimized || precompile) {
-		result = BuildPipeline(device, driver_cache, *inputs, {},
-		                       precompile ? "precompile" : "optimized", pipeline.pipeline);
-		RequireBuiltPipeline<Inputs>(result, pipeline, precompile ? "precompile" : "optimized");
+		const char* name = expedited ? "expedited" : precompile ? "precompile" : "optimized";
+		result = BuildPipeline(device, driver_cache, *inputs, {}, name, pipeline.pipeline);
+		RequireBuiltPipeline<Inputs>(result, pipeline, name);
 		if (history != nullptr) {
 			history->Built(fingerprint);
 		}

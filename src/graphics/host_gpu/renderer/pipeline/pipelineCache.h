@@ -471,6 +471,14 @@ private:
 	uint64_t m_compute_from_cache = 0;
 	uint64_t m_compute_from_previous = 0;
 	uint64_t m_compute_compiled   = 0;
+	// Queued precompile builds the renderer stopped for at a program's first use, since their
+	// pipeline was needed: run on its own thread, or waited for while a worker ran them.
+	struct Stops {
+		uint64_t                 count = 0;
+		std::chrono::nanoseconds time {0};
+	};
+	Stops m_expedited_ran;
+	Stops m_expedited_waited;
 
 	void InitializeDriverCache();
 	// Where pipeline builds go: the driver cache and its history, or while a background rebuild
@@ -532,6 +540,9 @@ private:
 	// `requeue`: the key's job runs again (PrecompileOutcome::Provided).
 	void EnqueuePrecompileJob(uint64_t key, std::string label, PrecompileBuild build,
 	                          PipelineBuildMode mode, uint64_t order, bool requeue = false);
+	// Finishes a program's precompile build before the program's first use, if one is queued (run
+	// here) or running (waited for), and counts and logs the stop.
+	void ExpeditePrecompile(uint64_t key, uint64_t shader_hash);
 	// Abandons the precompile builds that ran past the time budget.
 	void CheckPrecompileTimeouts();
 	// Boot threads while recorded or listed builds are left (or were queued less than a while

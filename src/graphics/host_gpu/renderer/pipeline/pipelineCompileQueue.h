@@ -26,6 +26,18 @@ namespace Libs::Graphics {
 // Vulkan-free so that the bookkeeping can be tested without a device.
 class PipelineCompileQueue {
 public:
+	// What Expedite did for the calling thread.
+	enum class Expedited : uint8_t {
+		// Nothing: the job had finished, or is unknown.
+		Nothing,
+		// It ran the queued job itself.
+		Ran,
+		// It waited for the thread running the job.
+		Waited,
+		// It gave up waiting; the job still runs.
+		TimedOut,
+	};
+
 	using Job     = Common::UniqueFunction<uint64_t>;
 	using Discard = Common::UniqueFunction<void, uint64_t>;
 
@@ -58,9 +70,12 @@ public:
 	// Returns once the ticket's result is available to TakeCompleted (or was taken): a job that
 	// has not started runs on the calling thread, a running one is waited for.
 	void Expedite(uint64_t ticket);
-	// Like Expedite, but waits at most `max_wait` for a running job. Returns whether the result
-	// is available.
-	bool Expedite(uint64_t ticket, std::chrono::milliseconds max_wait);
+	// Like Expedite, but waits at most `max_wait` for a running job. The result is available
+	// unless it returns TimedOut.
+	Expedited Expedite(uint64_t ticket, std::chrono::milliseconds max_wait);
+	// Whether the calling thread runs a job in Expedite: a build that something waits for, unlike
+	// the same job on a worker.
+	[[nodiscard]] static bool RunsExpedited();
 	// At most `count` (1 to the thread count) workers start jobs from now on; running jobs are
 	// not interrupted.
 	void                   SetActiveThreads(uint32_t count);
