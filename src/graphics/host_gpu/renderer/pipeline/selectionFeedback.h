@@ -48,6 +48,12 @@ public:
 	                  const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
 	                  std::vector<uint32_t>& words, std::vector<uint8_t>& demoted);
 
+	// Whether image resource i of the stage PrepareStage was last called for may bind as null
+	// because its memory was overwritten (--skip-overwritten-textures); notes that it does. Only a
+	// candidate whose selection the feedback would report, of a table that never selected such a
+	// one: the shader showed that it does not read them.
+	[[nodiscard]] bool SkipOverwritten(uint32_t image);
+
 	// At a frame boundary: copies the frame's regions for the host and reads the feedback of
 	// every earlier frame whose copy completed.
 	void EndFrame();
@@ -69,6 +75,7 @@ private:
 	struct Entry {
 		CandidateSelection::Candidate* candidate = nullptr;
 		bool                           demoted   = false;
+		bool                           skipped   = false; // Its memory was overwritten.
 	};
 	struct Record {
 		CandidateSelection::Table* table  = nullptr;
@@ -109,9 +116,12 @@ private:
 	PendingFrame             m_current;
 	std::deque<PendingFrame> m_pending;
 	uint32_t                 m_head = 0;
-	// Regions of identical bindings within the frame: content hash -> base.
-	std::unordered_map<uint64_t, uint32_t> m_regions;
+	// Regions of identical bindings within the frame: content hash -> base and first entry.
+	std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> m_regions;
 	std::vector<Entry>                     m_scratch;
+	// The table of each image resource of the last prepared stage, and its place in the frame's
+	// entries.
+	std::vector<std::pair<CandidateSelection::Table*, uint32_t>> m_images;
 	// Report counters since the last report.
 	uint64_t                              m_report_frames  = 0;
 	uint64_t                              m_report_binds   = 0;

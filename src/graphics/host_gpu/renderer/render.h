@@ -431,6 +431,10 @@ private:
 	std::vector<TextureMemoFront> m_texture_memo_front =
 	    std::vector<TextureMemoFront>(TextureMemoFrontSize);
 	size_t m_texture_memo_sweep_at = TextureMemoFirstSweep;
+	// The guest memory of the images table candidates resolved to (--skip-overwritten-textures):
+	// a candidate is asked about before an image is created for it again.
+	static constexpr size_t TableTextureRangeLimit = 65536;
+	std::unordered_map<TextureMemoKey, GuestRange, TextureMemoKeyHash> m_table_texture_ranges;
 	uint64_t m_texture_memo_serial   = 0;
 	// Advances with every erased entry: bindings keep entry pointers only within one epoch.
 	uint64_t m_texture_memo_epoch = 1;

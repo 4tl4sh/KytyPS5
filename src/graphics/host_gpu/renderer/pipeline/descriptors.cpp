@@ -1043,6 +1043,13 @@ void RenderExecutor::ResetBindings() {
 	m_bound_images.clear();
 }
 
+// One of the images a GPU-selected descriptor table lists: the shader reaches at most a few of
+// them, and which ones the host cannot know.
+static bool IsTableCandidate(const ShaderRecompiler::IR::ImageResource& resource) {
+	return !resource.indirect_resources.empty() ||
+	       resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -1074,6 +1081,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	// descriptors; such a binding takes no part in the repeated-T# sharing below.
 	m_context.GetSelectionFeedback().PrepareStage(program, snapshot, m_selection_words,
 	                                              m_demoted_images);
+	auto&      texture_cache    = m_context.GetTextureCache();
+	const bool skip_overwritten = texture_cache.SkipsOverwritten();
+	uint64_t   skipped          = 0;
 	for (uint32_t i = 0; i < image_count; i++) {
 		// Texture cache lines about this resolution name the binding.
 		const ExtentReport::SourceScope source_scope({ReportStageName(program.stage),
@@ -1096,6 +1106,21 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		binding.same_as = UINT32_MAX;
 		const auto key  = MakeTextureMemoKey(resource, value);
+		// A table keeps listing the placements a transient target left. Such a T# would read the
+		// images written there since; creating an image for each fills the device memory.
+		const bool skips =
+		    skip_overwritten && !resource.written && !resource.atomic && IsTableCandidate(resource);
+		if (skips) {
+			const auto known = m_table_texture_ranges.find(key);
+			if (known != m_table_texture_ranges.end() && texture_cache.Overwritten(known->second) &&
+			    m_context.GetSelectionFeedback().SkipOverwritten(i)) {
+				binding.image_id   = {};
+				binding.image_view = nullptr;
+				binding.mip_views.clear();
+				skipped++;
+				continue;
+			}
+		}
 		if (seen_mask != 0 && !DecodeNativeDescriptor<ShaderTextureResource>(value).IsNull()) {
 			const auto hash = TextureMemoKeyHash {}(key);
 			for (auto probe = hash;; probe++) {
@@ -1125,7 +1150,17 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		if (binding.same_as == UINT32_MAX) {
 			ResolveTextureMemo(resource, value, key, binding);
 		}
+		if (skips && binding.image_id) {
+			if (m_table_texture_ranges.size() >= TableTextureRangeLimit) {
+				m_table_texture_ranges.clear();
+			}
+			const auto& data = texture_cache.GetImage(binding.image_id).info.data;
+			m_table_texture_ranges.try_emplace(key, GuestRange {data.address, data.size});
+		}
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
+	}
+	if (skipped != 0) {
+		OverwrittenCandidates::Count().fetch_add(skipped, std::memory_order_relaxed);
 	}
 	prepared.bindless_heaps.clear();
 	prepared.bindless_srt.clear();
@@ -1305,6 +1340,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			binding.image_view = binding.mip_views.front();
 		} else {
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+		}
+		if (texture_cache.SkipsOverwritten() && resource.written && !IsTableCandidate(resource)) {
+			texture_cache.NoteStorageWrite(binding.image_id);
 		}
 	}
 }

@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
+#include "graphics/host_gpu/renderer/cache/memoryWriters.h"
 #include "graphics/host_gpu/renderer/cache/metadataOwnership.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/pipeline/unboundBindingReport.h"
@@ -563,6 +564,83 @@ void TestMetadataOwnership() {
         "forgetting one owner keeps the other");
 }
 
+// Which memory of images other images were written over (MemoryWriters).
+void TestMemoryWriters() {
+  using Libs::Graphics::MemoryWriters;
+  constexpr uint64_t K = MemoryWriters::GranuleSize;
+  constexpr uint64_t base = 0x30e0000000ull;
+  constexpr uint64_t size = 16 * K;
+  MemoryWriters writers;
+  writers.Note(base, size, 100);
+  Check(!writers.Overwritten(base, size, 100), "an image over its own memory");
+  // One granule further on, as placements move: a sixteenth is kept.
+  writers.Note(base + K, size, 101);
+  Check(writers.Overwritten(base, size, 101),
+        "the placement a target left is overwritten");
+  Check(!writers.Overwritten(base + K, size, 101), "its new placement is not");
+  Check(!writers.Overwritten(base, size - K, 101) &&
+            !writers.Overwritten(base + 2 * K, size, 101),
+        "a range never written as an image is no left placement");
+  writers.Note(base, size, 102);
+  Check(!writers.Overwritten(base, size, 102) &&
+            writers.Overwritten(base + K, size, 102),
+        "a placement written again is current, the other one is not");
+
+  // The same frame's earlier writes do not hide a later one between them.
+  writers.Note(base + K, size, 102);
+  writers.Note(base, size, 102);
+  Check(!writers.Overwritten(base, size, 102),
+        "an image written again within the frame");
+
+  // Another extent at the address is a view of the same resource.
+  writers.Note(base, 2 * size, 103);
+  Check(!writers.Overwritten(base, size, 103), "an image at the same address");
+
+  // An image over half of another leaves the other half.
+  constexpr uint64_t half = base + 0x1000000;
+  writers.Note(half, size, 200);
+  writers.Note(half + size / 2, size, 200);
+  Check(!writers.Overwritten(half, size, 200), "a half kept image");
+  // More than an eighth kept: 3 of 16 granules.
+  writers.Note(half + 3 * K, K, 200);
+  writers.Note(half + 3 * K, 5 * K, 200);
+  Check(!writers.Overwritten(half, size, 200), "three sixteenths kept");
+  writers.Note(half + 2 * K, 6 * K, 200);
+  Check(writers.Overwritten(half, size, 200), "an eighth kept");
+
+  // Not longer than RecentFrames after the write over it.
+  Check(writers.Overwritten(half, size, 200 + MemoryWriters::RecentFrames) &&
+            !writers.Overwritten(half, size, 201 + MemoryWriters::RecentFrames),
+        "the answer ends with the frames");
+
+  // Memory something else wrote belongs to no image.
+  writers.Forget(half + 9 * K + 5, 1);
+  Check(!writers.Overwritten(half, size, 200), "a store ends the answer");
+  writers.Note(half + size / 2, size, 200);
+  Check(writers.Overwritten(half, size, 200),
+        "a write of the same frame after the store counts");
+  writers.Forget(0, uint64_t{1} << 46u);
+  Check(!writers.Overwritten(half, size, 200), "everything unmapped");
+
+  // Ends inside granules: only whole granules decide, a range without one is
+  // never overwritten.
+  constexpr uint64_t ends = base + 0x2000000;
+  writers.Note(ends + 0x100, 2 * K, 300);
+  writers.Note(ends + K, K, 300);
+  Check(writers.Overwritten(ends + 0x100, 2 * K, 300), "one whole granule");
+  writers.Note(ends + 0x8000, K, 300);
+  writers.Note(ends, 4 * K, 300);
+  Check(!writers.Overwritten(ends + 0x8000, K, 300), "no whole granule");
+
+  // Across a 1 GiB page.
+  constexpr uint64_t page = 0x3100000000ull;
+  writers.Note(page - 8 * K, size, 400);
+  writers.Note(page - 9 * K, size, 400);
+  Check(writers.Overwritten(page - 8 * K, size, 400), "across pages");
+  writers.Forget(page, 3 * K);
+  Check(!writers.Overwritten(page - 8 * K, size, 400), "forget across pages");
+}
+
 } // namespace
 
 int main() {
@@ -578,6 +656,7 @@ int main() {
   TestCopyWindow();
   TestExpandedHtiles();
   TestMetadataOwnership();
+  TestMemoryWriters();
   std::printf("ExtentReportTests: ok\n");
   return 0;
 }

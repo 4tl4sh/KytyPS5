@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -48,6 +49,9 @@ public:
 		uint64_t selected   = 0;
 		uint32_t quiet      = 0; // Observed frames in which nothing of the table was selected.
 		bool     eager      = false;
+		// The shader selected a candidate whose memory was overwritten: none of the table's is
+		// skipped for that any more.
+		bool                                    reads_overwritten = false;
 		std::unordered_map<uint64_t, Candidate> candidates;
 	};
 
@@ -105,6 +109,12 @@ public:
 		table.eager = true;
 		m_eager_tables++;
 		return true;
+	}
+
+	// A candidate skipped because its memory was overwritten was selected. Returns true when this
+	// ended the skipping for the table.
+	static bool SelectedSkipped(Table& table) {
+		return !std::exchange(table.reads_overwritten, true);
 	}
 
 	// Drops candidates not bound since `frame` - ForgetFrames; `frame` must be no later than the

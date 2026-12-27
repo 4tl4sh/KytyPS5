@@ -187,6 +187,10 @@ struct ConfigOptions {
 	bool                   pageable_memory                 = true;
 	// The texture cache frees images at once while usage is above the device memory limit.
 	bool                   over_limit_collection           = true;
+	// Textures of GPU-selected descriptor tables whose memory the game has written other images
+	// over since bind as null instead of keeping an image each (MemoryWriters). Needs the selection
+	// feedback, which shows whether the shaders select such textures.
+	bool                   skip_overwritten_textures       = false;
 	bool                   no_shader_simplification        = false;
 	ShaderSimplification   shader_simplification           = ShaderSimplification::Full;
 	// Log the lane width the GPU driver runs each guest shader stage with.
@@ -340,6 +344,7 @@ InPlaceReadbacks      GetInPlaceReadbacks();
 MemoryReclaim         GetMemoryReclaim();
 bool                  PageableMemoryEnabled();
 bool                  OverLimitCollectionEnabled();
+bool                  SkipOverwrittenTexturesEnabled();
 bool                  ShaderSimplificationDisabled();
 ShaderSimplification  GetShaderSimplification();
 bool                  LogPipelineExecutables();

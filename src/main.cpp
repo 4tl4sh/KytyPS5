@@ -279,7 +279,9 @@ static void PrintUsage() {
 	    "  --no-pageable-memory                 Do not use Vulkan's memory priorities and\n"
 	    "                                       pageable device memory.\n"
 	    "  --no-over-limit-collection           Do not free textures at once while device memory\n"
-	    "                                       is above its limit.\n");
+	    "                                       is above its limit.\n"
+	    "  --skip-overwritten-textures          Create no image for table textures whose memory\n"
+	    "                                       the game has rendered over (less video memory).\n");
 	::printf(
 	    "  --no-selection-feedback             Bind every candidate texture of GPU-selected\n"
 	    "                                       descriptor tables, also the ones the shaders\n"
@@ -503,6 +505,8 @@ static constexpr Flag FLAGS[] = {
     {"--no-selection-feedback", &ConfigOptions::selection_feedback, false},
     {"--no-pageable-memory", &ConfigOptions::pageable_memory, false},
     {"--no-over-limit-collection", &ConfigOptions::over_limit_collection, false},
+    {"--skip-overwritten-textures", &ConfigOptions::skip_overwritten_textures},
+    {"--no-skip-overwritten-textures", &ConfigOptions::skip_overwritten_textures, false},
     {"--gpu-checkpoints", &ConfigOptions::gpu_checkpoints},
     {"--no-gpu-checkpoints", &ConfigOptions::gpu_checkpoints, false},
     {"--lazy-bda-sync", &ConfigOptions::lazy_bda_sync},

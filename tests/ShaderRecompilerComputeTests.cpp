@@ -565,6 +565,10 @@ struct TextureCacheTestAccess {
     cache.FreeImage(id);
   }
 
+  static void SkipOverwritten(TextureCache &cache, bool skip) {
+    cache.m_skip_overwritten = skip;
+  }
+
   static void ClearImage(TextureCache &cache, CommandBuffer &command,
                          ImageId id, const vk::ImageSubresourceRange &range,
                          const vk::ClearValue &clear) {
@@ -23114,6 +23118,290 @@ public:
             LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical,
                                                                 size) == 0,
             "selection feedback release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // --skip-overwritten-textures: a GPU-selected table lists eight textures of
+  // 64 KiB. Once a texture was written as a storage image and another image was
+  // written over its memory, the table binds it as null. The texture at the
+  // other image's address, one that was never written as an image, one written
+  // again, one whose memory the CPU wrote and one overwritten RecentFrames ago
+  // bind, as does every candidate the shader writes or with the option off.
+  void CheckOverwrittenTableTextures() {
+    constexpr const char *name = "OverwrittenTableTextures";
+    constexpr uintptr_t base = 0x0000000204c00000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr auto keys = base, sampled_table = base + 0x1000,
+                   written_table = base + 0x1800, direct = base + 0x1e00,
+                   output = base + 0x8000;
+    constexpr u32 rows = 8, groups = 4;
+    const auto texture = [](u32 row) {
+      return base + 0x40000u + uint64_t{row} * 0x10000u;
+    };
+    // As CheckSelectionFeedback: table[(keys[wg] ^ 0) & 7], a load into
+    // output[wg] or a store of 2000.
+    const auto table_shader = [](bool written, u32 table_offset) {
+      std::vector<u32> code{EncodeSop2(0x1e, 9, 8, InlineU32(2)),
+                            EncodeSmem0(0x00, 10),
+                            EncodeSmem1(0, 9),
+                            EncodeSopp(0x0c, 0),
+                            EncodeSop2(0x12, 10, 10, 2),
+                            EncodeSop2(0x0e, 10, 10, InlineU32(7)),
+                            EncodeSop2(0x1e, 10, 10, InlineU32(5)),
+                            EncodeSop2(0x02, 10, 10, 255),
+                            table_offset,
+                            EncodeSmem0(0x03, 16),
+                            EncodeSmem1(0, 10),
+                            EncodeSopp(0x0c, 0),
+                            EncodeVop1(0x01, 20, InlineU32(0)),
+                            EncodeVop1(0x01, 21, InlineU32(0))};
+      if (written) {
+        AppendVMovLiteral(&code, 4, 2000u);
+        code.insert(code.end(), {EncodeMimg0(0x08, 1), EncodeMimg1(4, 20, 4)});
+      } else {
+        code.insert(code.end(), {EncodeMimg0(0x00, 1), EncodeMimg1(4, 20, 4),
+                                 0xbf8c3f70u, EncodeVop1(0x01, 30, 9),
+                                 EncodeMubuf0(0x1c), EncodeMubuf1(4, 1, 30)});
+      }
+      AppendEnd(&code);
+      return code;
+    };
+    // Stores s[4] at texel (0, 0) of the T# at `direct`.
+    std::vector<u32> direct_code{EncodeSmem0(0x03, 16),
+                                 0xfa000000u | static_cast<u32>(direct - base),
+                                 EncodeSopp(0x0c, 0),
+                                 EncodeVop1(0x01, 20, InlineU32(0)),
+                                 EncodeVop1(0x01, 21, InlineU32(0)),
+                                 EncodeVop1(0x01, 4, 4),
+                                 EncodeMimg0(0x08, 1),
+                                 EncodeMimg1(4, 20, 4)};
+    AppendEnd(&direct_code);
+    const auto sampled_code = table_shader(false, 0x1000u);
+    const auto written_code = table_shader(true, 0x1800u);
+    for (const auto *code :
+         {&sampled_code, &written_code,
+          const_cast<const std::vector<u32> *>(&direct_code)})
+      ShaderMapUserData(
+          reinterpret_cast<uint64_t>(code->data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                0x10000, 0, &physical) == 0,
+            "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10,
+                                                     physical, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "mapping failed");
+    std::memset(mapped, 0, size);
+    // Linear R32Uint, 256 texels wide: 1 KiB per line.
+    const auto sharp = [](uint64_t address, u32 height) {
+      return ShaderTextureResource{
+          {static_cast<u32>(address >> 8u),
+           (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u) |
+               (3u << 30u),
+           63u | ((height - 1u) << 14u),
+           DstSel(4, 5, 6, 7) |
+               (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+               (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+           0, 0x00700000u, 0, 0}};
+    };
+    for (u32 row = 0; row < rows; ++row) {
+      const auto value = sharp(texture(row), 64);
+      for (const auto table : {sampled_table, written_table})
+        std::memcpy(reinterpret_cast<void *>(table + row * 32u), value.fields,
+                    sizeof(value.fields));
+      const u32 texel = 100u + row;
+      std::memcpy(reinterpret_cast<void *>(texture(row)), &texel,
+                  sizeof(texel));
+    }
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &shaders = processor.GetShCtx();
+      auto &executor = context.GetRenderExecutor();
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      for (u32 sgpr = 0; sgpr < 16; ++sgpr)
+        shaders.SetCsUserSgpr(sgpr, 0);
+      shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+      shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+      ShaderBufferResource out{};
+      out.UpdateAddress48(output);
+      out.fields[2] = groups * sizeof(u32);
+      out.fields[3] =
+          DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      const auto store = [&](uint64_t address, const void *data, size_t bytes) {
+        Require(name, "guest store", context.InvalidateMemory(address, bytes),
+                "the store left the mapped memory");
+        std::memcpy(reinterpret_cast<void *>(address), data, bytes);
+      };
+      const auto program = [&](const std::vector<u32> &code) {
+        shaders.SetCsShader(
+            {.data_addr = reinterpret_cast<uint64_t>(code.data()),
+             .num_thread_x = 64,
+             .num_thread_y = 1,
+             .num_thread_z = 1,
+             .wave_size = 64,
+             .user_sgpr = 8,
+             .tgid_x_en = true});
+      };
+      // Writes the image at `address` through a T# the shader names itself.
+      const auto write = [&](uint64_t address, u32 height, u32 value) {
+        const auto image = sharp(address, height);
+        store(direct, image.fields, sizeof(image.fields));
+        shaders.SetCsUserSgpr(4, value);
+        program(direct_code);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      // The rows a frame binds, as a bit mask; the frame's dispatch selects
+      // `selected`.
+      const auto bound = [&](bool written, u32 selected) {
+        for (u32 i = 0; i < 4; ++i)
+          shaders.SetCsUserSgpr(4 + i, out.fields[i]);
+        const std::array<u32, groups> words{selected, selected, selected,
+                                            selected};
+        store(keys, words.data(), sizeof(words));
+        program(written ? written_code : sampled_code);
+        ShaderComputeInputInfo input{};
+        (void)context.GetPipelineCache().GetComputeProgram(shaders.GetCs(),
+                                                           input);
+        const auto &info = input.stage.program->info;
+        const auto &snapshot = *input.stage.resources;
+        PreparedBindings bindings;
+        executor.PrepareBindings(input.stage, bindings);
+        u32 mask = 0, listed = 0, own = rows;
+        for (u32 root = 0; root < info.images.size(); ++root) {
+          for (const auto index : info.images[root].indirect_resources) {
+            const auto address = uint64_t{snapshot.images[index].dwords[0]}
+                                 << 8u;
+            for (u32 row = 0; row < rows; ++row) {
+              if (address != texture(row))
+                continue;
+              listed |= 1u << row;
+              if (index == root)
+                own = row;
+              if (bindings.images[index].image_id)
+                mask |= 1u << row;
+            }
+          }
+        }
+        // The table's own descriptor is no candidate and always binds.
+        Require(name, "the table lists every row",
+                listed == 0xffu && own != 5 && own != 7,
+                "the table is not enumerated, or its own descriptor is a row "
+                "that is overwritten");
+        RenderExecutorTestAccess::ResetBindings(executor);
+        processor.DispatchDirect(groups, 1, 1, 0x41u);
+        context.GetSelectionFeedback().EndFrame();
+        scheduler.Finish();
+        return mask;
+      };
+      const auto outputs = [&] {
+        std::array<u32, groups> values{};
+        context.GetBufferCache().ReadMemory(output, sizeof(values));
+        Require(name, "output readback",
+                LibKernel::Memory::TryReadBacking(output, values.data(),
+                                                  sizeof(values)),
+                "the output could not be read back");
+        return values;
+      };
+      const auto expect = [&](const char *check, u32 mask, u32 wanted) {
+        if (mask != wanted)
+          std::fprintf(stderr, "%s: bound rows 0x%02x, expected 0x%02x\n",
+                       check, mask, wanted);
+        Require(name, check, mask == wanted, "wrong table candidates bound");
+      };
+      // Rows 4, 5 and 7 are written as images of their own, row 6 never is;
+      // then one image over the memory of rows 4 to 7.
+      const auto overwrite = [&] {
+        for (const u32 row : {4u, 5u, 7u})
+          write(texture(row), 64, 200u + row);
+        write(texture(4), 256, 300u);
+      };
+
+      TextureCacheTestAccess::SkipOverwritten(cache, false);
+      expect("every row binds", bound(false, 1), 0xffu);
+      overwrite();
+      expect("nothing is skipped with the option off", bound(false, 1), 0xffu);
+
+      TextureCacheTestAccess::SkipOverwritten(cache, true);
+      expect("every row binds before a write", bound(false, 1), 0xffu);
+      overwrite();
+      expect("the overwritten rows bind as null", bound(false, 1), 0x5fu);
+      Require(name, "the selected row is read",
+              outputs() == std::array<u32, groups>{101, 101, 101, 101},
+              "a bound row did not serve its texel");
+      (void)bound(true, 1);
+      expect("a written table keeps every row", bound(true, 1), 0xffu);
+
+      write(texture(5), 64, 205u);
+      expect("a row written again binds", bound(false, 5), 0x7fu);
+      Require(name, "the row written again is read",
+              outputs() == std::array<u32, groups>{205, 205, 205, 205},
+              "the row written again did not serve its texel");
+
+      const u32 texel = 107;
+      store(texture(7), &texel, sizeof(texel));
+      expect("a row the CPU wrote binds", bound(false, 7), 0xffu);
+
+      overwrite();
+      expect("overwritten again", bound(false, 1), 0x5fu);
+      TextureCacheTestAccess::SkipFrames(cache, MemoryWriters::RecentFrames);
+      expect("still overwritten", bound(false, 1), 0x5fu);
+      TextureCacheTestAccess::SkipFrames(cache, 1);
+      expect("the answer ends after RecentFrames", bound(false, 1), 0xffu);
+
+      // A render target over the memory of rows 6 and 7 counts as well.
+      TextureCache::ImageDesc target{};
+      target.type = TextureCache::BindingType::RenderTarget;
+      target.info.data = {texture(6), 0x20000};
+      target.info.pixel_format = vk::Format::eR32Uint;
+      target.info.guest_format = Prospero::BufferFormat::k32UInt;
+      target.info.type = Prospero::ImageType::kColor2D;
+      target.info.extent = {256, 128, 1};
+      target.info.resources = {1, 1};
+      target.info.pitch = 256;
+      target.info.bytes_per_block = 4;
+      target.info.samples = 1;
+      target.info.tile_mode = Prospero::TileMode::kLinear;
+      target.info.UpdateSize();
+      target.view_info.format = target.info.pixel_format;
+      target.view_info.type = vk::ImageViewType::e2D;
+      target.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      const auto target_id = cache.FindImage(target);
+      (void)cache.FindRenderTarget(target_id, target);
+      expect("a render target overwrites", bound(false, 1), 0x7fu);
+
+      // The shader selects an overwritten row: the feedback shows it, and none
+      // of the table's rows is skipped after that.
+      expect("a selected overwritten row is skipped once", bound(false, 7),
+             0x7fu);
+      (void)bound(false, 1);
+      expect("then the table binds every row", bound(false, 7), 0xffu);
+
+      TextureCacheTestAccess::SkipOverwritten(cache, false);
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical,
+                                                                size) == 0,
+            "release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -82357,6 +82645,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--selection-feedback-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckSelectionFeedback();
+    vulkan.CheckOverwrittenTableTextures();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--bindless-slot-reuse-only") == 0) {
@@ -82794,6 +83083,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNativeDepthHtile();
   vulkan.CheckDepthEqualPositions();
   vulkan.CheckSelectionFeedback();
+  vulkan.CheckOverwrittenTableTextures();
   vulkan.CheckBindlessSlotImageReuse();
   vulkan.CheckBindlessIntegerTexels();
   vulkan.CheckSwappedDepthReadback();

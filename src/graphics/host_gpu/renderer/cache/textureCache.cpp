@@ -200,6 +200,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
 	m_over_limit_collection = Config::OverLimitCollectionEnabled();
+	m_skip_overwritten      = Config::SkipOverwrittenTexturesEnabled();
 	UpdateGcMarks();
 }
 
@@ -2733,6 +2734,7 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	image.lapsed_target_metadata = {};
 	RefreshImage(id);
 	CommitGpuWrite(image);
+	NoteMemoryWriter(image);
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
 }
@@ -2787,6 +2789,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
+	NoteMemoryWriter(image);
 	if (image.info.HasSeparateStencil()) {
 		if (desc.info.HasSeparateStencil()) {
 			const auto  stencil_id  = AssociateStencil(id, desc.info.stencil);
@@ -2829,6 +2832,25 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	image.buffer_written        = false;
 	image.buffer_written_range  = {};
 	image.native_write_sequence = ++m_event_sequence;
+}
+
+void TextureCache::NoteMemoryWriter(const Image& image) {
+	if (m_skip_overwritten && image.registered && !image.depth_id) {
+		m_memory_writers.Note(image.info.data.address, image.info.data.size, m_gc_tick);
+	}
+}
+
+void TextureCache::NoteStorageWrite(ImageId id) {
+	std::scoped_lock lock {m_lock};
+	// A stencil plane's color copy: the depth image's own memory is not written.
+	if (const auto& image = m_slot_images[id]; !image.info.IsDepth()) {
+		NoteMemoryWriter(image);
+	}
+}
+
+bool TextureCache::Overwritten(GuestRange range) {
+	std::scoped_lock lock {m_lock};
+	return m_skip_overwritten && m_memory_writers.Overwritten(range.address, range.size, m_gc_tick);
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -3376,6 +3398,10 @@ void TextureCache::PrepareGpuBufferWrite(uint64_t address, uint64_t size,
 	std::scoped_lock lock {m_lock};
 	ForgetWrittenBack(address, size, extent == BufferWriteExtent::Conservative);
 	m_expanded_htiles.Forget(address, size);
+	// The extent of a written V# covers whole heaps of images and proves no write to any of them.
+	if (extent == BufferWriteExtent::Exact) {
+		m_memory_writers.Forget(address, size);
+	}
 	// Collected first: publishing reads other images of the region.
 	Common::SmallVector<ImageId, 8> ids;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { ids.push_back(id); });
@@ -3507,6 +3533,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size, bool guest_
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	// A store that faulted on a page writes the rest of it without another fault.
 	m_expanded_htiles.Forget(page_begin, page_end - page_begin);
+	m_memory_writers.Forget(page_begin, page_end - page_begin);
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
@@ -3657,6 +3684,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	ForgetWrittenBack(address, size, false);
 	m_expanded_htiles.Forget(address, size);
+	m_memory_writers.Forget(address, size);
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;

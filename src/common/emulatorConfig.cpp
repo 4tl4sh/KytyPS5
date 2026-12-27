@@ -381,6 +381,10 @@ bool OverLimitCollectionEnabled() {
 	return g_config->over_limit_collection;
 }
 
+bool SkipOverwrittenTexturesEnabled() {
+	return g_config->skip_overwritten_textures;
+}
+
 bool ShaderSimplificationDisabled() {
 	return g_config->no_shader_simplification ||
 	       g_config->shader_simplification == ShaderSimplification::Off;

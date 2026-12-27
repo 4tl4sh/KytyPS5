@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
+#include "graphics/host_gpu/renderer/cache/memoryWriters.h"
 #include "graphics/host_gpu/renderer/cache/metadataOwnership.h"
 #include "graphics/host_gpu/renderer/cache/unusedLayoutHold.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -390,6 +391,14 @@ void GpuTimestamps::MaybeRotate(int64_t now_ns) {
 			              holds.released_short, holds.returned,
 			              UnusedLayoutHold::Returns::ReturnFrames);
 			line += hold_counts;
+			// Table textures bound as null because their memory was rendered over.
+			if (const auto skipped = OverwrittenCandidates::Count().load(std::memory_order_relaxed);
+			    skipped != 0) {
+				char skip_counts[96];
+				std::snprintf(skip_counts, sizeof(skip_counts),
+				              ", table textures of overwritten memory skipped %" PRIu64, skipped);
+				line += skip_counts;
+			}
 			// Depth targets whose guest HTile was written as expanded before a native pass.
 			const auto htile = HtileExpansion::Totals();
 			char       htile_counts[96];

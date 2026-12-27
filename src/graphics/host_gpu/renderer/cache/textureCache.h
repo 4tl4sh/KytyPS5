@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/extentReport.h"
 #include "graphics/host_gpu/renderer/cache/htileExpansion.h"
 #include "graphics/host_gpu/renderer/cache/layoutChangeLog.h"
+#include "graphics/host_gpu/renderer/cache/memoryWriters.h"
 #include "graphics/host_gpu/renderer/cache/metadataOwnership.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
@@ -111,6 +112,12 @@ public:
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
+	// A shader names the storage image itself and writes it.
+	void NoteStorageWrite(ImageId id);
+	// Whether other images were written over the memory of an image that was written there
+	// (--skip-overwritten-textures).
+	[[nodiscard]] bool          Overwritten(GuestRange range);
+	[[nodiscard]] bool          SkipsOverwritten() const { return m_skip_overwritten; }
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
 	// Another view of a target FindRenderTarget/FindDepthTarget acquired for this draw (a window
 	// of its layers, RenderExecutor's mesh layer windows).
@@ -484,6 +491,9 @@ private:
 	[[nodiscard]] bool CanDownloadStencil(const Image& association) const;
 	void DownloadStencil(Image& association, Buffer& destination, uint64_t destination_offset);
 	void CommitGpuWrite(Image& image);
+	// The image is the target of a write the guest is known to make: a render or depth target, or
+	// a storage image the shader names itself. One a table merely lists is no proof.
+	void NoteMemoryWriter(const Image& image);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
@@ -533,6 +543,8 @@ private:
 	std::vector<WrittenBack>                          m_written_back;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	ExpandedHtiles                                    m_expanded_htiles;
+	bool                                              m_skip_overwritten = false;
+	MemoryWriters                                     m_memory_writers;
 	// Image::target_metadata of every image, by address (MetadataOwnership).
 	TargetMetadataOwners<ImageId> m_target_metadata_owners;
 	// Ends the image's ownership of its color target metadata (a guest CPU store into its memory).

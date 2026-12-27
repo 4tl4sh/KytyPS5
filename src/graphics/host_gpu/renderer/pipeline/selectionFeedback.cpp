@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <tuple>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -98,6 +99,7 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
                                      std::vector<uint32_t>& words, std::vector<uint8_t>& demoted) {
 	words.clear();
 	demoted.clear();
+	m_images.clear();
 	const auto& bindings = program.bindings;
 	if (bindings.selection_roots == 0) return;
 	words.assign(IR::SelectionFeedbackHeaderDwords + bindings.selection_roots,
@@ -110,6 +112,7 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 	words[2]           = m_current.stamp;
 	const auto& images = program.info.images;
 	demoted.assign(images.size(), 0);
+	m_images.assign(images.size(), {});
 	uint32_t ordinal = 0;
 	for (uint32_t root = 0; root < images.size(); root++) {
 		const auto& resource = images[root];
@@ -134,9 +137,10 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 			content = Mix(content, reinterpret_cast<uint64_t>(&candidate) | uint64_t {demote});
 		}
 		uint32_t   base  = IR::NoSelectionRegion;
+		uint32_t   first = static_cast<uint32_t>(m_current.entries.size());
 		const auto found = m_regions.find(content);
 		if (found != m_regions.end()) {
-			base = found->second;
+			std::tie(base, first) = found->second;
 		} else {
 			base = Allocate(count);
 			if (base == IR::NoSelectionRegion) {
@@ -146,17 +150,18 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 				for (auto& entry: m_scratch)
 					entry.demoted = false;
 			} else {
-				m_regions.emplace(content, base);
+				m_regions.emplace(content, std::pair {base, first});
 			}
-			m_current.records.push_back({&table, base,
-			                             static_cast<uint32_t>(m_current.entries.size()), count,
-			                             program.shader_hash, root});
+			m_current.records.push_back({&table, base, first, count, program.shader_hash, root});
 			m_current.entries.insert(m_current.entries.end(), m_scratch.begin(), m_scratch.end());
 		}
 		words[IR::SelectionFeedbackHeaderDwords + ordinal++] = base;
 		m_report_binds++;
 		for (uint32_t k = 1; k < count; k++) {
 			if (m_scratch[k].candidate == nullptr) continue;
+			if (base != IR::NoSelectionRegion) {
+				m_images[resource.indirect_resources[k]] = {&table, first + k};
+			}
 			m_report_bound++;
 			if (m_scratch[k].demoted) {
 				demoted[resource.indirect_resources[k]] = 1;
@@ -165,6 +170,14 @@ void SelectionFeedback::PrepareStage(const IR::CompiledShaderInfo& program,
 			}
 		}
 	}
+}
+
+bool SelectionFeedback::SkipOverwritten(uint32_t image) {
+	if (image >= m_images.size()) return false;
+	const auto [table, entry] = m_images[image];
+	if (table == nullptr || table->reads_overwritten) return false;
+	m_current.entries[entry].skipped = true;
+	return true;
 }
 
 void SelectionFeedback::EndFrame() {
@@ -257,6 +270,13 @@ void SelectionFeedback::Decode(PendingFrame& frame) {
 			}
 			auto& entry = entries[k];
 			CandidateSelection::Selected(*record.table, entry.candidate, frame.frame);
+			if (entry.skipped && CandidateSelection::SelectedSkipped(*record.table)) {
+				LOGF(
+				    "Selection feedback: shader %016" PRIx64 " selected a texture of its table %u "
+				    "(%u candidates) whose memory other images were written over, at frame %" PRIu64
+				    "; the table's textures are not skipped for that any more\n",
+				    record.shader, record.root, record.count, frame.frame);
+			}
 			if (entry.demoted && m_selection.Missed(*record.table)) {
 				LOGF("Selection feedback: shader %016" PRIx64
 				     " selected a candidate of its table %u "
