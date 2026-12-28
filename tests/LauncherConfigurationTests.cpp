@@ -138,6 +138,19 @@ TEST_F(LauncherConfigurationTests, ExportsWithEarlierReadbackKeysLoad) {
   EXPECT_FALSE(configuration.game_thread_readbacks);
 }
 
+// Skipping textures the game has rendered over is off unless its box is ticked.
+TEST_F(LauncherConfigurationTests, SkipOverwrittenTexturesIsOffByDefault) {
+  EXPECT_FALSE(Configuration().skip_overwritten_textures);
+  const auto missing =
+      ReadSection({{QStringLiteral("no_selection_feedback"), false}});
+  EXPECT_EQ(missing.value("skip_overwritten_textures").toString(),
+            QStringLiteral("false"));
+  const auto ticked =
+      ReadSection({{QStringLiteral("skip_overwritten_textures"), true}});
+  EXPECT_EQ(ticked.value("skip_overwritten_textures").toString(),
+            QStringLiteral("true"));
+}
+
 TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
   Configuration written;
   written.present_mode = Configuration::PresentMode::Immediate;
@@ -152,6 +165,7 @@ TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
   written.occlusion_queries = false;
   written.recording_thread = false;
   written.game_thread_readbacks = false;
+  written.skip_overwritten_textures = true;
   written.fullscreen_enabled = true;
   written.command_buffer_dump_folder = QString();
   {

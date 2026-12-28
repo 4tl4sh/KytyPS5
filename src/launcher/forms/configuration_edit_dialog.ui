@@ -310,6 +310,12 @@
               <property name="text"><string>Let game threads fetch GPU results themselves (faster)</string></property>
              </widget>
             </item>
+            <item row="21" column="1">
+             <widget class="QCheckBox" name="checkBox_skip_overwritten_textures">
+              <property name="toolTip"><string>Free the video memory of textures the game still lists but has rendered over and no longer uses. Off by default. Try it on graphics cards with 12 GB or less, where the game can run out of video memory. Does nothing together with "Keep every listed texture loaded". Untick it if textures are missing.</string></property>
+              <property name="text"><string>Skip overwritten textures (for cards with 12 GB or less)</string></property>
+             </widget>
+            </item>
            </layout>
           </widget>
          </item>

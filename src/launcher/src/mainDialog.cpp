@@ -297,6 +297,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << "--in-place-readbacks" << EnumToText(info.in_place_readbacks);
 	AddFlag(args, !info.game_thread_readbacks, "--no-guest-thread-readbacks");
 	AddFlag(args, !info.game_thread_readbacks, "--no-narrow-readbacks");
+	AddFlag(args, info.skip_overwritten_textures, "--skip-overwritten-textures");
 	AddFlag(args, info.gpu_thread_priority, "--gpu-thread-priority");
 	AddFlag(args, !info.recording_thread, "--no-vulkan-recording-thread");
 	args << "--vblank-frequency" << QString::number(info.vblank_frequency);
