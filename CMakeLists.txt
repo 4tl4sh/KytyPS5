@@ -1577,12 +1577,42 @@ endif()
 if (WIN32)
 	set(KYTY_STREAMLINE_SDK "${CMAKE_CURRENT_SOURCE_DIR}/_Build/deps/streamline/sdk" CACHE PATH
 	    "NVIDIA Streamline SDK for frame generation (optional)")
-	if (EXISTS "${KYTY_STREAMLINE_SDK}/include/sl.h")
+	option(KYTY_FETCH_STREAMLINE_HEADERS
+	       "Automatically fetch NVIDIA Streamline SDK headers when KYTY_STREAMLINE_SDK is absent" ON)
+	set(_kyty_streamline_include "${KYTY_STREAMLINE_SDK}/include")
+	if (NOT EXISTS "${_kyty_streamline_include}/sl.h" AND KYTY_FETCH_STREAMLINE_HEADERS)
+		set(_kyty_streamline_dir "${CMAKE_BINARY_DIR}/_deps/streamline-headers")
+		if (NOT EXISTS "${_kyty_streamline_dir}/include/sl.h")
+			set(_kyty_streamline_zip "${CMAKE_BINARY_DIR}/_deps/streamline-v2.14.16.zip")
+			message(STATUS "Frame generation: fetching NVIDIA Streamline v2.14.16 headers")
+			file(DOWNLOAD
+			     "https://github.com/NVIDIA-RTX/Streamline/archive/refs/tags/v2.14.16.zip"
+			     "${_kyty_streamline_zip}"
+			     STATUS _kyty_sl_status)
+			list(GET _kyty_sl_status 0 _kyty_sl_code)
+			if (_kyty_sl_code EQUAL 0)
+				file(ARCHIVE_EXTRACT INPUT "${_kyty_streamline_zip}"
+				     DESTINATION "${_kyty_streamline_dir}"
+				     PATTERNS "Streamline-2.14.16/include/*")
+				if (EXISTS "${_kyty_streamline_dir}/Streamline-2.14.16/include/sl.h")
+					file(COPY "${_kyty_streamline_dir}/Streamline-2.14.16/include"
+					     DESTINATION "${_kyty_streamline_dir}")
+				endif()
+			else()
+				list(GET _kyty_sl_status 1 _kyty_sl_err)
+				message(WARNING "Frame generation: failed to fetch Streamline headers (${_kyty_sl_err})")
+			endif()
+		endif()
+		if (EXISTS "${_kyty_streamline_dir}/include/sl.h")
+			set(_kyty_streamline_include "${_kyty_streamline_dir}/include")
+		endif()
+	endif()
+	if (EXISTS "${_kyty_streamline_include}/sl.h")
 		set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/frameGeneration.cpp"
-		             APPEND PROPERTY INCLUDE_DIRECTORIES "${KYTY_STREAMLINE_SDK}/include")
+		             APPEND PROPERTY INCLUDE_DIRECTORIES "${_kyty_streamline_include}")
 		set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/frameGeneration.cpp"
 		             APPEND PROPERTY COMPILE_DEFINITIONS KYTY_FRAMEGEN_STREAMLINE=1)
-		message(STATUS "Frame generation: Streamline SDK found in ${KYTY_STREAMLINE_SDK}")
+		message(STATUS "Frame generation: Streamline SDK headers found in ${_kyty_streamline_include}")
 	else()
 		message(STATUS "Frame generation: off (no Streamline SDK in ${KYTY_STREAMLINE_SDK})")
 	endif()
