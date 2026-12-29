@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/envSwitch.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -250,6 +251,16 @@ void CommandScheduler::WaitTick(uint64_t tick) {
 	}
 }
 
+static Common::EnvSwitch g_pop_no_wait("pop_no_wait", 1);
+
+void CommandScheduler::NotePendingFront() {
+	m_pending_front_tick.store(
+	    m_pending_operations.empty() ? UINT64_MAX : m_pending_operations.front().tick,
+	    std::memory_order_release);
+	m_pending_operation_count.store(static_cast<uint32_t>(m_pending_operations.size()),
+	                                std::memory_order_release);
+}
+
 void CommandScheduler::PopPendingOperations() {
 	for (;;) {
 		PendingOperation operation;
@@ -260,8 +271,46 @@ void CommandScheduler::PopPendingOperations() {
 			}
 			operation = std::move(m_pending_operations.front());
 			m_pending_operations.pop();
+			NotePendingFront();
 		}
 		WaitPriorityOperations(operation.tick);
+		RunOperation(std::move(operation.callback));
+	}
+}
+
+void CommandScheduler::TryPopPendingOperations() {
+	if (m_pending_operation_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	const auto front = m_pending_front_tick.load(std::memory_order_acquire);
+	if (front >= CurrentTick()) {
+		return;
+	}
+	if (!m_master.IsFree(front)) {
+		m_master.Refresh();
+		if (!m_master.IsFree(front)) {
+			return;
+		}
+	}
+	const bool no_wait = g_pop_no_wait.On();
+	for (;;) {
+		PendingOperation operation;
+		{
+			std::lock_guard lock(m_operation_mutex);
+			if (m_pending_operations.empty() ||
+			    !m_master.IsFree(m_pending_operations.front().tick)) {
+				return;
+			}
+			if (no_wait && PriorityOperationsUpTo(m_pending_operations.front().tick)) {
+				return;
+			}
+			operation = std::move(m_pending_operations.front());
+			m_pending_operations.pop();
+			NotePendingFront();
+		}
+		if (!no_wait) {
+			WaitPriorityOperations(operation.tick);
+		}
 		RunOperation(std::move(operation.callback));
 	}
 }
@@ -340,7 +389,12 @@ uint64_t CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operati
 			}
 			m_priority_operations.insert(at, {std::move(operation), tick, writes, kind});
 		} else {
+			if (m_pending_operations.empty()) {
+				m_pending_front_tick.store(tick, std::memory_order_release);
+			}
 			m_pending_operations.push({std::move(operation), tick});
+			m_pending_operation_count.store(static_cast<uint32_t>(m_pending_operations.size()),
+			                                std::memory_order_release);
 		}
 		m_last_queued_tick = std::max(m_last_queued_tick, tick);
 		lock.unlock();
@@ -418,16 +472,17 @@ void CommandScheduler::DrainPriorityOperations() {
 	    lock, [this] { return m_priority_operations.empty() && m_priority_active_tick == 0; });
 }
 
+bool CommandScheduler::PriorityOperationsUpTo(uint64_t tick) const {
+	const bool active_before_or_at = m_priority_active_tick != 0 && m_priority_active_tick <= tick;
+	const bool queued_before_or_at =
+	    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
+	return active_before_or_at || queued_before_or_at;
+}
+
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
-	m_operation_available.wait(lock, [this, tick] {
-		const bool active_before_or_at =
-		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
-		const bool queued_before_or_at =
-		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
-		return !active_before_or_at && !queued_before_or_at;
-	});
+	m_operation_available.wait(lock, [this, tick] { return !PriorityOperationsUpTo(tick); });
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
