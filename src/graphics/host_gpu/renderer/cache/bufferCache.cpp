@@ -888,7 +888,7 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 				}
 			});
 		}
-		TouchHotPages(result.base, result.size, MaxHotTouchPages, request.done != nullptr);
+		TouchHotPages(result.base, result.size, 16, request.done != nullptr);
 		DrainPublished();
 		const auto buffer_id = FindBuffer(result.base, result.size);
 		auto&      buffer    = m_slot_buffers[buffer_id];
