@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/backoffSpinLock.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -512,6 +513,7 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_state = gpu;
+	BackoffSpinLock::SetGpuThread(true);
 	if (const auto processor = Config::GpuCoreReservationEnabled()
 	                               ? Common::Thread::ReserveCoreForCurrentThread()
 	                               : -1;
@@ -624,6 +626,7 @@ void GuestGpu::ThreadRun(void* data) {
 		if (should_stop) {
 			gpu->m_gfx_cp->BufferWait();
 			g_gpu_state = nullptr;
+			BackoffSpinLock::SetGpuThread(false);
 			return;
 		}
 
