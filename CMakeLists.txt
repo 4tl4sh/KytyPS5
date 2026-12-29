@@ -531,7 +531,7 @@ function(add_kyty_full_emulator_test target source)
 		target_link_libraries(${target} kyty_emulator_core)
 	endif()
 	if (WIN32)
-		target_link_libraries(${target} iphlpapi dxgi wintrust crypt32)
+		target_link_libraries(${target} iphlpapi dxgi wintrust crypt32 psapi)
 	endif()
 	if (KYTY_CLANG_CL)
 		target_link_libraries(${target} onecore)
@@ -1530,8 +1530,8 @@ if (WIN32)
 	target_link_libraries(kyty_emulator setupapi)
 	target_link_libraries(kyty_emulator ws2_32)
 	target_link_libraries(kyty_emulator dxgi)
-	# The signature check of NVIDIA's Streamline runtime (frameGeneration.cpp).
-	target_link_libraries(kyty_emulator wintrust crypt32)
+	# The signature check of NVIDIA's Streamline runtime (frameGeneration.cpp) and QueryWorkingSetEx.
+	target_link_libraries(kyty_emulator wintrust crypt32 psapi)
 endif()
 # Frame generation (upscaler/frameGeneration.cpp, KYTY_FRAMEGEN): compiled against the NVIDIA
 # Streamline SDK's headers when the SDK is unpacked under _Build/deps/streamline/sdk (it is never

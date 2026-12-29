@@ -179,6 +179,10 @@ void                   SettleLabelAccess(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
 // The mapped size from vaddr, at most size; 0 when vaddr itself is unmapped.
 [[nodiscard]] uint64_t MappedRangeSize(uint64_t vaddr, uint64_t size);
+// For telling whether the guest still touches a range (the buffer cache's hot set).
+bool TrimGuestPages(uint64_t vaddr, uint64_t size);
+void GuestRangesTouched(std::span<const uint64_t> starts, uint64_t size,
+                        std::vector<uint8_t>& touched);
 // The guest mapping that holds `vaddr`, or the first one after it: [*start, *end). False when
 // there is none.
 [[nodiscard]] bool NextMappedRange(uint64_t vaddr, uint64_t* start, uint64_t* end);
