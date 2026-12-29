@@ -163,17 +163,14 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 		        m_ui->lineEdit_shader_log_folder->setEnabled(
 		            log == Configuration::LogDirection::File);
 	        });
-	// Pro mode shows the upscaler and its folder.
-	const auto show_pssr = [this] {
-		const bool pro = m_ui->checkBox_pro->isChecked();
-		const auto upscaler =
-		    TextToEnum<Configuration::PssrUpscaler>(m_ui->comboBox_pssr_upscaler->currentText());
-		m_ui->pssrLayout->setRowVisible(0, pro);
-		m_ui->pssrLayout->setRowVisible(1, pro && upscaler == Configuration::PssrUpscaler::DLSS);
-		m_ui->pssrLayout->setRowVisible(2, pro && upscaler == Configuration::PssrUpscaler::FSR);
-	};
-	connect(m_ui->checkBox_pro, &QCheckBox::toggled, this, show_pssr);
-	connect(m_ui->comboBox_pssr_upscaler, &QComboBox::currentTextChanged, this, show_pssr);
+	connect(m_ui->checkBox_pro, &QCheckBox::toggled, this,
+	        &ConfigurationEditDialog::UpdateUpscalerControls);
+	connect(m_ui->comboBox_pssr_upscaler, &QComboBox::currentTextChanged, this,
+	        &ConfigurationEditDialog::UpdateUpscalerControls);
+	connect(m_ui->comboBox_dlss_render_preset, &QComboBox::currentTextChanged, this,
+	        &ConfigurationEditDialog::UpdateUpscalerControls);
+	connect(m_ui->comboBox_frame_generation, &QComboBox::currentTextChanged, this,
+	        &ConfigurationEditDialog::UpdateUpscalerControls);
 	connect(m_ui->checkBox_cmd_dump, &QCheckBox::toggled, this,
 	        [this](bool flag) { m_ui->lineEdit_cmd_dump_folder->setEnabled(flag); });
 	connect(m_ui->comboBox_printf_direction, &QComboBox::currentTextChanged, this,
@@ -342,8 +339,12 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_renderdoc_capture->setChecked(info.renderdoc_enabled);
 	m_ui->checkBox_pro->setChecked(info.pro_enabled);
 	ListInit(m_ui->comboBox_pssr_upscaler, info.pssr_upscaler);
+	ListInit(m_ui->comboBox_dlss_render_preset, info.dlss_render_preset);
 	m_ui->lineEdit_dlss_folder->setText(info.dlss_folder);
 	m_ui->lineEdit_fsr_folder->setText(info.fsr_folder);
+	ListInit(m_ui->comboBox_frame_generation, info.frame_generation);
+	m_ui->lineEdit_streamline_folder->setText(info.streamline_folder);
+	m_ui->spinBox_unreal_render_scale->setValue(info.unreal_render_scale);
 	m_ui->checkBox_amd_cpu->setChecked(info.amd_cpu_enabled);
 	m_ui->checkBox_guest_tsc->setChecked(info.guest_tsc_enabled);
 #if !defined(_WIN32)
@@ -355,6 +356,7 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 #endif
 	upscaler->setCurrentIndex(qMax(0, upscaler->findText(EnumToText(info.pssr_upscaler))));
 #endif
+	UpdateUpscalerControls();
 #if defined(__APPLE__)
 	m_ui->checkBox_amd_cpu->setVisible(false);
 #endif
@@ -508,6 +510,33 @@ void ConfigurationEditDialog::ShowTab(QWidget* page) {
 	}
 }
 
+void ConfigurationEditDialog::UpdateUpscalerControls() {
+	const bool pro = m_ui->checkBox_pro->isChecked();
+	const auto upscaler =
+	    TextToEnum<Configuration::PssrUpscaler>(m_ui->comboBox_pssr_upscaler->currentText());
+	const auto preset = TextToEnum<Configuration::DlssRenderPreset>(
+	    m_ui->comboBox_dlss_render_preset->currentText());
+	const auto frame_gen = TextToEnum<Configuration::FrameGenerationMode>(
+	    m_ui->comboBox_frame_generation->currentText());
+	const bool is_dlss = upscaler == Configuration::PssrUpscaler::DLSS;
+	const bool is_fsr  = upscaler == Configuration::PssrUpscaler::FSR;
+#if defined(_WIN32)
+	constexpr bool supports_frame_gen = true;
+#else
+	constexpr bool supports_frame_gen = false;
+#endif
+	m_ui->pssrLayout->setRowVisible(0, pro || m_ui->comboBox_pssr_upscaler->count() > 1);
+	m_ui->pssrLayout->setRowVisible(1, is_dlss);
+	m_ui->pssrLayout->setRowVisible(2, is_dlss);
+	m_ui->pssrLayout->setRowVisible(3, pro && is_fsr);
+	m_ui->pssrLayout->setRowVisible(4, supports_frame_gen);
+	m_ui->pssrLayout->setRowVisible(
+	    5, supports_frame_gen &&
+	           (is_dlss || frame_gen != Configuration::FrameGenerationMode::Off));
+	m_ui->spinBox_unreal_render_scale->setEnabled(
+	    !(is_dlss && preset != Configuration::DlssRenderPreset::Auto));
+}
+
 QString ConfigurationEditDialog::GetAddonsDirectory() const {
 	return m_global_settings ? m_addons_dir_edit->text().trimmed() : QString();
 }
@@ -612,8 +641,14 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.pro_enabled               = ui.checkBox_pro->isChecked();
 	info.pssr_upscaler =
 	    TextToEnum<Configuration::PssrUpscaler>(ui.comboBox_pssr_upscaler->currentText());
-	info.dlss_folder               = ui.lineEdit_dlss_folder->text();
+	info.dlss_render_preset = TextToEnum<Configuration::DlssRenderPreset>(
+	    ui.comboBox_dlss_render_preset->currentText());
+	info.dlss_folder               = ui.lineEdit_dlss_folder->text().trimmed();
 	info.fsr_folder                = ui.lineEdit_fsr_folder->text();
+	info.frame_generation = TextToEnum<Configuration::FrameGenerationMode>(
+	    ui.comboBox_frame_generation->currentText());
+	info.streamline_folder         = ui.lineEdit_streamline_folder->text().trimmed();
+	info.unreal_render_scale       = ui.spinBox_unreal_render_scale->value();
 	info.amd_cpu_enabled           = ui.checkBox_amd_cpu->isChecked();
 	info.guest_tsc_enabled         = ui.checkBox_guest_tsc->isChecked();
 	info.shader_log_direction = TextToEnum<Configuration::LogDirection>(
@@ -642,7 +677,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 
 void ConfigurationEditDialog::save() {
 	for (auto* field:
-	     {m_ui->lineEdit_dlss_folder, m_ui->lineEdit_fsr_folder, m_ui->lineEdit_shader_log_folder,
+	     {m_ui->lineEdit_fsr_folder, m_ui->lineEdit_shader_log_folder,
 	      m_ui->lineEdit_printf_file, m_ui->lineEdit_cmd_dump_folder}) {
 		if (field->isEnabled() && !field->isHidden() && field->text().isEmpty()) {
 			ShowTab(field);

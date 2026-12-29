@@ -99,8 +99,12 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(renderdoc_enabled);
 	KYTY_CFG_SET(pro_enabled);
 	KYTY_CFG_SET(pssr_upscaler);
+	KYTY_CFG_SET(dlss_render_preset);
 	KYTY_CFG_SET(dlss_folder);
 	KYTY_CFG_SET(fsr_folder);
+	KYTY_CFG_SET(frame_generation);
+	KYTY_CFG_SET(streamline_folder);
+	KYTY_CFG_SET(unreal_render_scale);
 	KYTY_CFG_SET(amd_cpu_enabled);
 	KYTY_CFG_SET(guest_tsc_enabled);
 	KYTY_CFG_SET(elf);
@@ -221,8 +225,18 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(renderdoc_enabled);
 	KYTY_CFG_GET(guest_tsc_enabled);
 	KYTY_CFG_GET(pssr_upscaler);
+	KYTY_CFG_GET(dlss_render_preset);
+	if (EnumToText(dlss_render_preset).isEmpty()) {
+		dlss_render_preset = DlssRenderPreset::Auto;
+	}
 	KYTY_CFG_GET(dlss_folder);
 	KYTY_CFG_GET(fsr_folder);
+	KYTY_CFG_GET(frame_generation);
+	if (EnumToText(frame_generation).isEmpty()) {
+		frame_generation = FrameGenerationMode::Off;
+	}
+	KYTY_CFG_GET(streamline_folder);
+	unreal_render_scale = s.value("unreal_render_scale", unreal_render_scale).toInt();
 	pro_enabled     = s.value("pro_enabled", false).toBool();
 	amd_cpu_enabled = s.value("amd_cpu_enabled", false).toBool();
 	elf = s.value("elf", elf).toString();
@@ -287,6 +301,9 @@ bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error)
 	}
 	if (vblank_frequency < 30 || vblank_frequency > 360) {
 		return fail(tr("Vblank frequency must be between 30 and 360."));
+	}
+	if (unreal_render_scale < 10 || unreal_render_scale > 200) {
+		return fail(tr("Unreal 3D render scale must be between 10 and 200."));
 	}
 	if (flush_draws < 0) {
 		return fail(tr("Draws per GPU submit must be 0 or greater."));

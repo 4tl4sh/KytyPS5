@@ -158,6 +158,10 @@ TEST_F(LauncherConfigurationTests, StoredValuesReadBackUnchanged) {
   written.printf_output_file = QStringLiteral("game.log");
   written.shader_log_folder = QStringLiteral("shaders");
   written.pssr_upscaler = Configuration::PssrUpscaler::FSR;
+  written.dlss_render_preset = Configuration::DlssRenderPreset::Performance;
+  written.frame_generation = Configuration::FrameGenerationMode::X2;
+  written.streamline_folder = QStringLiteral("streamline");
+  written.unreal_render_scale = 75;
   written.in_place_readbacks = Configuration::InPlaceReadbacks::Off;
   written.maximal_reconvergence = Configuration::MaximalReconvergence::On;
   written.flush_draws = 16;
