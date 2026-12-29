@@ -1,9 +1,10 @@
-﻿#include "graphics/presentation/window.h"
+#include "graphics/presentation/window.h"
 
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/diagnosticMarker.h"
 #include "common/emulatorConfig.h"
+#include "common/envSwitch.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -142,6 +143,9 @@ namespace {
 std::unique_ptr<WindowContext> g_window;
 Common::Mutex                  g_luminance_mutex;
 DisplayLuminance               g_luminance;
+
+// KYTY_HOST_GAMEPADS=0 ignores the PC's physical gamepads.
+Common::EnvSwitch g_host_gamepads("host_gamepads", 1);
 
 } // namespace
 
@@ -331,6 +335,9 @@ static void GameEventFinger([[maybe_unused]] const EventFinger& f) {
 static void GameEventController([[maybe_unused]] const EventController& f) {
 	if (f.remapped) {
 		HostInputRemapGamepad(f.id);
+		return;
+	}
+	if (!g_host_gamepads.On()) {
 		return;
 	}
 

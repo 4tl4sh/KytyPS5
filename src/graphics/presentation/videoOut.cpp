@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/envSwitch.h"
 #include "common/gpuTiming.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -499,7 +500,7 @@ static int DeleteVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoOut
 // frame generation to pace. The present thread flips a done frame between the vblanks, at most
 // once a vblank period (the game's flip rate counts in periods too); the guest's vblanks keep
 // their own clock. 0: flips happen on the vblank ticks.
-static Common::LiveControl::Switch g_flip_when_done("flip_when_done", 1);
+static Common::EnvSwitch g_flip_when_done("flip_when_done", 1);
 
 static int64_t SteadyNs() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(
