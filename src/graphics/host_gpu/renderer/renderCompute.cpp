@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -399,7 +400,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool                                        async_compute,
                                     std::vector<std::pair<uint64_t, uint64_t>>* missing) {
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().TryPopPendingOperations();
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -513,6 +514,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
+	std::optional<FrameGen::UpscalerPass> upscaler_pass;
+	if (FrameGen::CapturesInputs()) {
+		const uint32_t groups[] {thread_group_x, thread_group_y, thread_group_z};
+		FrameGen::FindInputs(program.shader_hash, resources, bindings, groups);
+		upscaler_pass = FrameGen::FindUpscalerPass(resources, program.info.images, bindings);
+	}
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -596,8 +603,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	NoteBindless(noted);
 	const auto bound = BoundBufferRanges(program, bindings);
 	buffer.Note(vk_buffer, noted, &bound);
-	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
-	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+	const bool upscaler_instead = upscaler_pass && SkipsGamePass(*upscaler_pass);
+	if (upscaler_instead) {
+	} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+	           group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -621,6 +630,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
+	if (FrameGen::CapturesInputs()) {
+		FrameGen::CaptureInputs(m_context.GetGraphics(), m_context.GetTextureCache(), buffer);
+		if (upscaler_pass) {
+			UpscaleGameFrame(buffer, bindings, *upscaler_pass, program.shader_hash,
+			                 upscaler_instead);
+		}
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	// The guest clears color metadata with compute; the texture cache reads the clear code
 	// back on the next bind of the target. Submitting now keeps that readback a short copy
@@ -638,7 +654,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
                                       std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().TryPopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&

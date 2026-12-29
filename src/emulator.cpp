@@ -16,6 +16,7 @@
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "kernel/unrealCvars.h"
 #include "kytyGitVersion.h"
 #include "libs/agc.h"
 #include "libs/audio.h"
@@ -112,6 +113,8 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::Controller::Lifecycle>();
 	subsystems.Initialize<Libs::Audio::Lifecycle>();
 	subsystems.Initialize<Libs::Graphics::Lifecycle>();
+	// --unreal-cvar / --unreal-render-scale: apply console variables once the title runs.
+	Libs::LibKernel::UnrealCvars::Start(Config::UnrealCvars());
 }
 
 static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = false,
@@ -134,19 +137,19 @@ static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = fal
 static void Execute(const std::filesystem::path& game_patch) {
 	if (const auto list = Config::ExportPipelineListPath(); !list.empty()) {
 		// The renderer is up; the guest never starts.
-		std::quick_exit(Libs::Graphics::WindowExportPipelineList(list) ? 0 : 1);
+		Common::QuickExit(Libs::Graphics::WindowExportPipelineList(list) ? 0 : 1);
 	}
 	if (Config::PrecompileOnlyEnabled()) {
 		// The renderer is up; the guest never starts. The driver cache is written when this
 		// returns; builds abandoned past their time budget may still run, so the process ends
 		// without joining them.
-		std::quick_exit(Libs::Graphics::WindowPrecompilePipelines());
+		Common::QuickExit(Libs::Graphics::WindowPrecompilePipelines());
 	}
 	std::thread([game_patch] {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
 	}).detach();
 	Libs::Graphics::WindowRun();
-	std::quick_exit(0);
+	Common::QuickExit(0);
 }
 
 void Run(const RunOptions& options) {

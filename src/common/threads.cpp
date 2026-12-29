@@ -353,6 +353,36 @@ Thread::CpuPlace Thread::CurrentCpuPlace() {
 	return place;
 }
 
+bool Thread::PinCurrentThreadToEfficiencyCpus() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const auto& classes = GetCpuClasses();
+	if (classes.top == 0 || GetActiveProcessorGroupCount() != 1) {
+		return false;
+	}
+	DWORD_PTR process_mask = 0;
+	DWORD_PTR system_mask  = 0;
+	if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0) {
+		return false;
+	}
+	DWORD_PTR mask  = 0;
+	uint32_t  count = 0;
+	const size_t limit = std::min<size_t>(classes.by_processor.size(), sizeof(DWORD_PTR) * 8);
+	for (size_t cpu = 0; cpu < limit; ++cpu) {
+		const DWORD_PTR bit = DWORD_PTR {1} << cpu;
+		if ((process_mask & bit) != 0 && classes.by_processor[cpu] < classes.top) {
+			mask |= bit;
+			++count;
+		}
+	}
+	if (count < 8u || mask == 0) {
+		return false;
+	}
+	return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+#else
+	return false;
+#endif
+}
+
 int Thread::GetThreadIdUnique() {
 	static std::atomic<int> counter = 0;
 	static thread_local int tid     = ++counter;

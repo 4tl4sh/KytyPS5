@@ -1,6 +1,7 @@
 #include "kernel/memory.h"
 
 #include "common/assert.h"
+#include "common/driverAddressSpace.h"
 #include "common/guestStoreRing.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <magic_enum.hpp>
 #include <map>
 #include <memory>
@@ -28,6 +30,7 @@
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
+#include <psapi.h>
 #ifndef MEM_RESERVE_PLACEHOLDER
 #define MEM_RESERVE_PLACEHOLDER 0x00040000
 #endif
@@ -790,11 +793,11 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 	};
 
 	if (search_addr != 0) {
-		return find_in(search_addr, HOST_USER_MAX + 1u);
+		return find_in(search_addr, HostUserMax() + 1u);
 	}
 	auto addr = find_in(GUEST_DEFAULT_MAP_BASE, HOST_SYSTEM_MANAGED_MAX + 1u);
 	if (addr == 0) {
-		addr = find_in(HOST_USER_MIN, HOST_USER_MAX + 1u);
+		addr = find_in(HOST_USER_MIN, HostUserMax() + 1u);
 	}
 	return addr;
 }
@@ -2789,6 +2792,161 @@ bool TestGuestFreeRangeBounds() {
 	       !GuestFreeRangeContains(0x10000, 0x20000, 0x40000, 0x4000);
 }
 #endif
+
+bool TrimGuestPages(uint64_t vaddr, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Unlocking pages that are not locked takes them out of the working set (ERROR_NOT_LOCKED is
+	// success here).
+	return VirtualUnlock(reinterpret_cast<void*>(vaddr), size) != 0 ||
+	       GetLastError() == ERROR_NOT_LOCKED;
+#else
+	(void)vaddr;
+	(void)size;
+	return false;
+#endif
+}
+
+void GuestRangesTouched(std::span<const uint64_t> starts, uint64_t size,
+                        std::vector<uint8_t>& touched) {
+	touched.assign(starts.size(), 1);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	constexpr uint64_t HostPage = 0x1000;
+	const auto         each     = (size + HostPage - 1u) / HostPage;
+	if (starts.empty() || each == 0 || starts.size() * each > (uint64_t {1} << 20u)) {
+		return;
+	}
+	static thread_local std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+	pages.assign(starts.size() * each, {});
+	for (size_t i = 0; i < starts.size(); ++i) {
+		for (uint64_t page = 0; page < each; ++page) {
+			pages[i * each + page].VirtualAddress =
+			    reinterpret_cast<void*>((starts[i] & ~(HostPage - 1u)) + page * HostPage);
+		}
+	}
+	if (QueryWorkingSetEx(GetCurrentProcess(), pages.data(),
+	                      static_cast<DWORD>(pages.size() * sizeof(pages[0]))) == 0) {
+		return;
+	}
+	for (size_t i = 0; i < starts.size(); ++i) {
+		bool valid = false;
+		for (uint64_t page = 0; page < each && !valid; ++page) {
+			valid = pages[i * each + page].VirtualAttributes.Valid != 0;
+		}
+		touched[i] = valid ? 1 : 0;
+	}
+#else
+	(void)size;
+#endif
+}
+
+bool NextMappedRange(uint64_t vaddr, uint64_t* start, uint64_t* end) {
+	VirtualRanges::Range candidate {};
+	std::shared_lock     state(g_memory_state_mutex);
+	if (g_virtual_ranges == nullptr || !g_virtual_ranges->Query(vaddr, 1, &candidate)) {
+		return false;
+	}
+	*start = candidate.start;
+	*end   = candidate.start + candidate.size;
+	return true;
+}
+
+std::vector<uint64_t> FindInBacking(std::span<const uint8_t> pattern, uint64_t align, size_t limit,
+                                    uint64_t from, uint64_t to, uint64_t* scanned_bytes) {
+	uint64_t scanned = 0;
+	if (pattern.empty() || align == 0) {
+		return {};
+	}
+	constexpr uint64_t                       Chunk = 4u << 20u;
+	constexpr uint64_t                       Page  = 0x4000;
+	std::vector<uint64_t>                    found;
+	std::vector<uint8_t>                     buffer(2 * Chunk + pattern.size());
+	const std::boyer_moore_horspool_searcher searcher(pattern.begin(), pattern.end());
+	uint64_t                                 value = 0;
+	const bool                               word = align == sizeof(value) && pattern.size() == sizeof(value);
+	if (word) {
+		std::memcpy(&value, pattern.data(), sizeof(value));
+	}
+	// One run of backed bytes at `base`.
+	const auto search = [&](uint64_t base, const uint8_t* first, uint64_t size) {
+		if (word) {
+			for (uint64_t i = (align - base % align) % align;
+			     i + sizeof(value) <= size && found.size() < limit; i += align) {
+				uint64_t here = 0;
+				std::memcpy(&here, first + i, sizeof(here));
+				if (here == value) {
+					found.push_back(base + i);
+				}
+			}
+			return;
+		}
+		const auto* last = first + size;
+		for (const auto* hit = std::search(first, last, searcher); hit != last && found.size() < limit;
+		     hit             = std::search(hit + 1, last, searcher)) {
+			const auto address = base + static_cast<uint64_t>(hit - first);
+			if (address % align == 0) {
+				found.push_back(address);
+			}
+		}
+	};
+	for (uint64_t at = from; found.size() < limit;) {
+		uint64_t start = 0;
+		uint64_t end   = 0;
+		if (!NextMappedRange(at, &start, &end) || start >= to || end <= at) {
+			break;
+		}
+		start = std::max(start, at);
+		end   = std::min(end, to);
+		uint64_t   run_base = 0;
+		uint64_t   run_size = 0;
+		const auto flush    = [&](bool goes_on) {
+			if (run_size >= pattern.size()) {
+				search(run_base, buffer.data(), run_size);
+			}
+			const auto keep = goes_on ? std::min<uint64_t>(run_size, pattern.size() - 1) : 0;
+			if (keep != 0) {
+				std::memmove(buffer.data(), buffer.data() + run_size - keep, static_cast<size_t>(keep));
+			}
+			run_base += run_size - keep;
+			run_size = keep;
+		};
+		for (uint64_t pos = start; pos < end && found.size() < limit;) {
+			if (run_size == 0) {
+				run_base = pos;
+			}
+			uint64_t step = std::min<uint64_t>(Chunk, end - pos);
+			if (!TryReadBacking(pos, buffer.data() + run_size, step)) {
+				step = std::min(end, (pos / Page + 1) * Page) - pos;
+				if (!TryReadBacking(pos, buffer.data() + run_size, step)) {
+					flush(false);
+					pos += step;
+					continue;
+				}
+			}
+			scanned += step;
+			run_size += step;
+			pos += step;
+			if (run_size >= Chunk) {
+				flush(true);
+			}
+		}
+		flush(false);
+		at = end;
+	}
+	if (scanned_bytes != nullptr) {
+		*scanned_bytes = scanned;
+	}
+	return found;
+}
+
+bool StoreGuestBytes(uint64_t vaddr, const void* data, uint64_t size) {
+	if (size == 0 || g_guest_address_space == nullptr || !g_guest_address_space->IsBacked(vaddr, size)) {
+		return false;
+	}
+	if (g_gpu_resources != nullptr) {
+		(void)g_gpu_resources->InvalidateMemory(vaddr, size);
+	}
+	return TryWriteBacking(vaddr, data, size);
+}
 
 int KYTY_SYSV_ABI KernelVirtualQuery(const void* addr, int flags, VirtualQueryInfo* info,
                                      uint64_t info_size) {

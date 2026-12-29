@@ -22,6 +22,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSettings>
@@ -329,11 +330,33 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	AddFlag(args, info.pro_enabled, "--trinity");
 	if (info.pro_enabled) {
 		args << "--pssr-upscaler" << EnumToText(info.pssr_upscaler);
-		if (info.pssr_upscaler == Configuration::PssrUpscaler::DLSS) {
+		if (info.pssr_upscaler == Configuration::PssrUpscaler::DLSS &&
+		    !info.dlss_folder.isEmpty()) {
 			args << "--dlss-folder" << info.dlss_folder;
 		} else if (info.pssr_upscaler == Configuration::PssrUpscaler::FSR) {
 			args << "--fsr-folder" << info.fsr_folder;
 		}
+	} else if (info.pssr_upscaler == Configuration::PssrUpscaler::DLSS) {
+		args << "--upscaler" << EnumToText(info.pssr_upscaler);
+		if (!info.dlss_folder.isEmpty()) {
+			args << "--dlss-folder" << info.dlss_folder;
+		}
+	}
+	if (info.pssr_upscaler == Configuration::PssrUpscaler::DLSS &&
+	    info.dlss_render_preset != Configuration::DlssRenderPreset::Auto) {
+		const char* percent = nullptr;
+		switch (info.dlss_render_preset) {
+			case Configuration::DlssRenderPreset::Quality: percent = "66.6667"; break;
+			case Configuration::DlssRenderPreset::Balanced: percent = "58"; break;
+			case Configuration::DlssRenderPreset::Performance: percent = "50"; break;
+			case Configuration::DlssRenderPreset::UltraPerformance: percent = "33.3333"; break;
+			case Configuration::DlssRenderPreset::Auto: break;
+		}
+		if (percent != nullptr) {
+			args << "--upscaler-render-percent" << QString::fromLatin1(percent);
+		}
+	} else if (info.unreal_render_scale != 100) {
+		args << "--unreal-render-scale" << QString::number(info.unreal_render_scale);
 	}
 	AddFlag(args, info.amd_cpu_enabled, "--amd-cpu");
 	AddFlag(args, info.guest_tsc_enabled, "--guest-tsc");
@@ -477,6 +500,18 @@ void MainDialog::RunInterpreter(QProcess* process, const Configuration& info, bo
 #endif
 	process->setWorkingDirectory(QFileInfo(interpreter).absolutePath());
 #if defined(_WIN32)
+	if (info.frame_generation != Configuration::FrameGenerationMode::Off ||
+	    !info.streamline_folder.isEmpty()) {
+		auto env = QProcessEnvironment::systemEnvironment();
+		if (info.frame_generation != Configuration::FrameGenerationMode::Off) {
+			const int generated_frames = static_cast<int>(info.frame_generation);
+			env.insert(QStringLiteral("KYTY_FRAMEGEN"), QString::number(generated_frames));
+		}
+		if (!info.streamline_folder.isEmpty()) {
+			env.insert(QStringLiteral("KYTY_STREAMLINE_DIR"), info.streamline_folder);
+		}
+		process->setProcessEnvironment(env);
+	}
 	process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
 		args->flags |= static_cast<uint32_t>(CREATE_NEW_CONSOLE);
 		args->startupInfo->dwFlags &= ~static_cast<DWORD>(STARTF_USESTDHANDLES);

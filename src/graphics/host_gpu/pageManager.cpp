@@ -1,8 +1,10 @@
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/backoffSpinLock.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
 
@@ -56,27 +58,17 @@ constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
 	}
 	Log::WriteToConsoleAndLog(message);
 	std::fflush(nullptr);
-	std::_Exit(322);
+	Common::FatalExit(322);
 }
 
 class SpinGuard final {
 public:
-	explicit SpinGuard(std::atomic_flag& lock): m_lock(lock) {
-		while (m_lock.test_and_set(std::memory_order_acquire)) {
-#if defined(__x86_64__) || defined(_M_X64)
-			_mm_pause();
-#elif defined(_M_ARM64)
-			__yield();
-#elif defined(__aarch64__)
-			asm volatile("yield");
-#endif
-		}
-	}
-	~SpinGuard() { m_lock.clear(std::memory_order_release); }
+	explicit SpinGuard(BackoffSpinLock& lock): m_lock(lock) { m_lock.lock(); }
+	~SpinGuard() { m_lock.unlock(); }
 	KYTY_CLASS_NO_COPY(SpinGuard);
 
 private:
-	std::atomic_flag& m_lock;
+	BackoffSpinLock& m_lock;
 };
 
 // The write-watcher peak of the process: count << PeakCountShift | page address.
@@ -222,7 +214,8 @@ struct PageManager::Impl {
 	static_assert(sizeof(PageState) == 8 && MaxWatchers == UINT16_MAX);
 
 	struct Region {
-		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
+		// Held across the protection changes of UpdateRegionWatchers (system calls).
+		BackoffSpinLock                     lock;
 		std::array<PageState, REGION_PAGES> pages;
 	};
 

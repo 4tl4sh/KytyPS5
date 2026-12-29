@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -65,6 +66,9 @@ public:
 	void                      Shutdown();
 	void                      Wait(uint64_t tick);
 	void                      PopPendingOperations();
+	// The same before a draw or dispatch, without sleeping on the completion thread or locking
+	// when the oldest deferred operation cannot be due yet (KYTY_POP_NO_WAIT).
+	void                      TryPopPendingOperations();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
@@ -172,9 +176,17 @@ private:
 		Common::UniqueFunction<void, TimestampPlace> callback;
 		GuestWrites                                  writes;
 	};
+	// (m_operation_mutex held.) Whether the completion thread still has a priority operation of
+	// `tick` or an earlier one queued or running.
+	[[nodiscard]] bool PriorityOperationsUpTo(uint64_t tick) const;
+	// (m_operation_mutex held, after a pop.) Brings the two hints below up to date.
+	void NotePendingFront();
+
 	// The recording thread's: timestamps no command was recorded behind yet.
 	std::vector<HeldTimestamp>   m_held_timestamps;
 	std::queue<PendingOperation> m_pending_operations;
+	std::atomic<uint32_t>        m_pending_operation_count {0};
+	std::atomic<uint64_t>        m_pending_front_tick {UINT64_MAX};
 	std::deque<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;

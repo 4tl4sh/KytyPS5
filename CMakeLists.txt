@@ -189,6 +189,19 @@ endif()
 
 option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 
+# Windows: the emulator's operator new/delete from mimalloc (src/main.cpp; KYTY_MIMALLOC=0 at
+# run time keeps the CRT heap). Vendored: 3rdparty/mimalloc, v2.5.2, as the Demon's Souls fork
+# has it. (Linux: not built; preload libmimalloc.so instead.)
+if(WIN32)
+	set(kyty_mimalloc_default ON)
+else()
+	set(kyty_mimalloc_default OFF)
+endif()
+option(KYTY_MIMALLOC "Windows: operator new/delete from mimalloc (vendored, v2.5.2)" ${kyty_mimalloc_default})
+if(KYTY_MIMALLOC AND NOT WIN32)
+	message(FATAL_ERROR "KYTY_MIMALLOC is Windows-only (src/main.cpp); on Linux preload libmimalloc.so")
+endif()
+
 config_compiler_and_linker()
 
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
@@ -461,6 +474,7 @@ add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 add_gpu_blit_shader(gpu_buffer_scatter gpu_buffer_scatter.comp)
+add_gpu_blit_shader(gpu_framegen_motion gpu_framegen_motion.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 add_gpu_blit_shader(gpu_mesh_layer_probe_mesh gpu_mesh_layer_probe.mesh --target-env spirv1.5)
@@ -530,7 +544,7 @@ function(add_kyty_full_emulator_test target source)
 		target_link_libraries(${target} kyty_emulator_core)
 	endif()
 	if (WIN32)
-		target_link_libraries(${target} iphlpapi dxgi)
+		target_link_libraries(${target} iphlpapi dxgi wintrust crypt32 psapi)
 	endif()
 	if (KYTY_CLANG_CL)
 		target_link_libraries(${target} onecore)
@@ -883,6 +897,20 @@ add_executable(guest_fault_report_tests EXCLUDE_FROM_ALL
 target_include_directories(guest_fault_report_tests PRIVATE ${inc_headers})
 target_link_libraries(guest_fault_report_tests fmt::fmt)
 
+add_executable(lane_local_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/LaneLocalTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/ShaderCFG.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp"
+)
+target_link_libraries(lane_local_tests fmt::fmt)
+target_include_directories(lane_local_tests PRIVATE ${inc_headers})
+
 add_executable(scalar_read_cache_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ScalarReadCacheTests.cpp"
 )
@@ -1215,6 +1243,7 @@ if(BUILD_TESTING)
 	add_test(NAME filtered_range_set COMMAND $<TARGET_FILE:filtered_range_set_tests>)
 	add_test(NAME pending_labels COMMAND $<TARGET_FILE:pending_labels_tests>)
 	add_test(NAME scalar_read_cache COMMAND $<TARGET_FILE:scalar_read_cache_tests>)
+	add_test(NAME lane_local COMMAND $<TARGET_FILE:lane_local_tests>)
 	add_test(NAME layout_change_log COMMAND $<TARGET_FILE:layout_change_log_tests>)
 	add_test(NAME guest_fault_report COMMAND $<TARGET_FILE:guest_fault_report_tests>)
 	add_test(NAME dcc_constant COMMAND $<TARGET_FILE:dcc_constant_tests>)
@@ -1398,6 +1427,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bindless-slot-reuse-only)
 	add_test(NAME bindless_integer_texels
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bindless-integer-texels-only)
+	add_test(NAME shader_recompiler_lane_local
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --lane-local-only)
 	add_test(NAME buffer_cache_ranges
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
 
@@ -1410,6 +1441,7 @@ if(BUILD_TESTING)
 		filtered_range_set_tests
 		pending_labels_tests
 		scalar_read_cache_tests
+		lane_local_tests
 		layout_change_log_tests
 		guest_fault_report_tests
 		dcc_constant_tests
@@ -1523,12 +1555,67 @@ add_dependencies(kyty_emulator kyty_noto_sans_fonts)
 install(FILES ${KYTY_NOTO_SANS_FONTS} DESTINATION assets/fonts)
 
 target_link_libraries(kyty_emulator kyty_emulator_core)
+if(KYTY_MIMALLOC)
+	# main.cpp replaces operator new/delete for this executable only: the allocations of the
+	# drivers and of the other modules stay on the process heap.
+	target_link_libraries(kyty_emulator mimalloc-static)
+	set_property(SOURCE "${KYTY_SOURCE_DIR}/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS KYTY_MIMALLOC=1)
+endif()
 if (WIN32)
 	target_link_libraries(kyty_emulator opengl32)
 	target_link_libraries(kyty_emulator iphlpapi)
 	target_link_libraries(kyty_emulator setupapi)
 	target_link_libraries(kyty_emulator ws2_32)
 	target_link_libraries(kyty_emulator dxgi)
+	# The signature check of NVIDIA's Streamline runtime (frameGeneration.cpp) and QueryWorkingSetEx.
+	target_link_libraries(kyty_emulator wintrust crypt32 psapi)
+endif()
+# Frame generation (upscaler/frameGeneration.cpp, KYTY_FRAMEGEN): compiled against the NVIDIA
+# Streamline SDK's headers when the SDK is unpacked under _Build/deps/streamline/sdk (it is never
+# part of the repository; a release zip from github.com/NVIDIA-RTX/Streamline/releases). Without
+# them the build has no frame generation. Streamline's DLLs are loaded at run time.
+if (WIN32)
+	set(KYTY_STREAMLINE_SDK "${CMAKE_CURRENT_SOURCE_DIR}/_Build/deps/streamline/sdk" CACHE PATH
+	    "NVIDIA Streamline SDK for frame generation (optional)")
+	option(KYTY_FETCH_STREAMLINE_HEADERS
+	       "Automatically fetch NVIDIA Streamline SDK headers when KYTY_STREAMLINE_SDK is absent" ON)
+	set(_kyty_streamline_include "${KYTY_STREAMLINE_SDK}/include")
+	if (NOT EXISTS "${_kyty_streamline_include}/sl.h" AND KYTY_FETCH_STREAMLINE_HEADERS)
+		set(_kyty_streamline_dir "${CMAKE_BINARY_DIR}/_deps/streamline-headers")
+		if (NOT EXISTS "${_kyty_streamline_dir}/include/sl.h")
+			set(_kyty_streamline_zip "${CMAKE_BINARY_DIR}/_deps/streamline-v2.14.16.zip")
+			message(STATUS "Frame generation: fetching NVIDIA Streamline v2.14.16 headers")
+			file(DOWNLOAD
+			     "https://github.com/NVIDIA-RTX/Streamline/archive/refs/tags/v2.14.16.zip"
+			     "${_kyty_streamline_zip}"
+			     STATUS _kyty_sl_status)
+			list(GET _kyty_sl_status 0 _kyty_sl_code)
+			if (_kyty_sl_code EQUAL 0)
+				file(ARCHIVE_EXTRACT INPUT "${_kyty_streamline_zip}"
+				     DESTINATION "${_kyty_streamline_dir}"
+				     PATTERNS "Streamline-2.14.16/include/*")
+				if (EXISTS "${_kyty_streamline_dir}/Streamline-2.14.16/include/sl.h")
+					file(COPY "${_kyty_streamline_dir}/Streamline-2.14.16/include"
+					     DESTINATION "${_kyty_streamline_dir}")
+				endif()
+			else()
+				list(GET _kyty_sl_status 1 _kyty_sl_err)
+				message(WARNING "Frame generation: failed to fetch Streamline headers (${_kyty_sl_err})")
+			endif()
+		endif()
+		if (EXISTS "${_kyty_streamline_dir}/include/sl.h")
+			set(_kyty_streamline_include "${_kyty_streamline_dir}/include")
+		endif()
+	endif()
+	if (EXISTS "${_kyty_streamline_include}/sl.h")
+		set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/frameGeneration.cpp"
+		             APPEND PROPERTY INCLUDE_DIRECTORIES "${_kyty_streamline_include}")
+		set_property(SOURCE "${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/frameGeneration.cpp"
+		             APPEND PROPERTY COMPILE_DEFINITIONS KYTY_FRAMEGEN_STREAMLINE=1)
+		message(STATUS "Frame generation: Streamline SDK headers found in ${_kyty_streamline_include}")
+	else()
+		message(STATUS "Frame generation: off (no Streamline SDK in ${KYTY_STREAMLINE_SDK})")
+	endif()
 endif()
 if (KYTY_CLANG_CL)
 	target_link_libraries(kyty_emulator onecore)
@@ -1592,6 +1679,9 @@ set(KYTY_PIPELINE_LISTS_DIR "" CACHE PATH "Folder of <title id>.kyplist pipeline
 if(KYTY_PIPELINE_LISTS_DIR AND NOT APPLE)
 	file(GLOB kyty_pipeline_lists "${KYTY_PIPELINE_LISTS_DIR}/*.kyplist")
 	install(FILES ${kyty_pipeline_lists} DESTINATION pipeline-lists)
+endif()
+if(KYTY_MIMALLOC)
+	install(FILES "${KYTY_THIRD_PARTY_DIR}/mimalloc/LICENSE" DESTINATION "licenses/mimalloc")
 endif()
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")

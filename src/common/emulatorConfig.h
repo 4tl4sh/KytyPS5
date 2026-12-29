@@ -171,9 +171,10 @@ struct ConfigOptions {
 	// (graphics/host_gpu/vulkanRecording.h; --no-vulkan-recording-thread: by the GPU thread).
 	bool vulkan_recording_thread = true;
 	// --export-pipeline-list / --import-pipeline-list (empty = off).
-	std::filesystem::path  export_pipeline_list;
-	std::filesystem::path  import_pipeline_list;
-	uint32_t               lookahead_threads               = 2;
+	std::filesystem::path    export_pipeline_list;
+	std::filesystem::path    import_pipeline_list;
+	std::vector<std::string> unreal_cvars; // "name=number" each (kernel/unrealCvars.h)
+	uint32_t                 lookahead_threads               = 2;
 	uint32_t               prepare_threads                 = 2;
 	bool                   tessellation_enabled        = false;
 	// Guest occlusion queries count samples on the GPU (--no-occlusion-queries: always visible).
@@ -331,9 +332,10 @@ bool                  NarrowReadbacksChosen();
 bool                  NarrowReadbacksEnabled();
 bool                  GuestThreadReadbacksEnabled();
 bool                  VulkanRecordingThreadEnabled();
-std::filesystem::path ExportPipelineListPath();
-std::filesystem::path ImportPipelineListPath();
-uint32_t LookaheadThreads();
+std::filesystem::path           ExportPipelineListPath();
+std::filesystem::path           ImportPipelineListPath();
+const std::vector<std::string>& UnrealCvars();
+uint32_t                        LookaheadThreads();
 uint32_t PrepareThreads();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();

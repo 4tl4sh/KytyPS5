@@ -55,6 +55,7 @@ protected:
 	void MakeTabsScrollable();
 	void GrowToFitContents();
 	void ShowTab(QWidget* page);
+	void UpdateUpscalerControls();
 
 	void moveEvent(QMoveEvent* event) override;
 	void resizeEvent(QResizeEvent* event) override;

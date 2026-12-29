@@ -345,6 +345,10 @@ std::filesystem::path ImportPipelineListPath() {
 	return g_config->import_pipeline_list;
 }
 
+const std::vector<std::string>& UnrealCvars() {
+	return g_config->unreal_cvars;
+}
+
 bool TessellationEnabled() {
 	return g_config->tessellation_enabled;
 }

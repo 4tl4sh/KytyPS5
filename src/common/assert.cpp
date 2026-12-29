@@ -3,11 +3,51 @@
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fmt/format.h>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace Common {
+
+void FatalExit(int status) noexcept {
+#if defined(_WIN32)
+	// Not ExitProcess (std::_Exit): it kills the other threads wherever they are and then runs
+	// the DLLs' detach routines on this one, where one may wait forever on what a killed thread
+	// held. The crashed emulator then stays a one-thread process that nothing can end, holding
+	// its memory and its files.
+	TerminateProcess(GetCurrentProcess(), static_cast<UINT>(status));
+#endif
+	std::_Exit(status);
+}
+
+static std::atomic<bool> g_exit_without_detach {false};
+static std::atomic<int>  g_quick_exit_status {0};
+
+void RegisterQuickExit() {
+	(void)at_quick_exit([] {
+		if (g_exit_without_detach.load(std::memory_order_relaxed)) {
+			std::fflush(nullptr);
+			FatalExit(g_quick_exit_status.load(std::memory_order_relaxed));
+		}
+	});
+}
+
+void ExitWithoutDetach() noexcept {
+	g_exit_without_detach.store(true, std::memory_order_relaxed);
+}
+
+void QuickExit(int status) {
+	g_quick_exit_status.store(status, std::memory_order_relaxed);
+	std::quick_exit(status);
+}
 
 static thread_local uint32_t g_recoverable_fatal_depth = 0;
 
@@ -28,7 +68,7 @@ RecoverableFatalScope::~RecoverableFatalScope() {
 	                                      title, text, file, line));
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
-	std::_Exit(321);
+	FatalExit(321);
 }
 
 void DbgExitIfHandler(const char* expr, const char* file, int line) {

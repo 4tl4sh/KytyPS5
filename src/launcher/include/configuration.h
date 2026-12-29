@@ -87,6 +87,12 @@ public:
 	enum class PssrUpscaler { Linear, DLSS, FSR };
 	Q_ENUM(PssrUpscaler)
 
+	enum class DlssRenderPreset { Auto, Quality, Balanced, Performance, UltraPerformance };
+	Q_ENUM(DlssRenderPreset)
+
+	enum class FrameGenerationMode { Off, X2, X3, X4, X5, X6 };
+	Q_ENUM(FrameGenerationMode)
+
 	enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 	Q_ENUM(AudioOutput)
 
@@ -192,8 +198,12 @@ public:
 	bool                   renderdoc_enabled           = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
+	DlssRenderPreset       dlss_render_preset          = DlssRenderPreset::Auto;
 	QString                dlss_folder;
 	QString                fsr_folder;
+	FrameGenerationMode    frame_generation            = FrameGenerationMode::Off;
+	QString                streamline_folder;
+	int                    unreal_render_scale         = 100;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
 	QStringList host_input_mapping;
@@ -264,8 +274,12 @@ public:
 		renderdoc_enabled           = other.renderdoc_enabled;
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
+		dlss_render_preset          = other.dlss_render_preset;
 		dlss_folder                 = other.dlss_folder;
 		fsr_folder                  = other.fsr_folder;
+		frame_generation            = other.frame_generation;
+		streamline_folder           = other.streamline_folder;
+		unreal_render_scale         = other.unreal_render_scale;
 		amd_cpu_enabled             = other.amd_cpu_enabled;
 		guest_tsc_enabled           = other.guest_tsc_enabled;
 		host_input_mapping = other.host_input_mapping;

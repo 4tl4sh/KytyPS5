@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/envSwitch.h"
 #include "common/gpuTiming.h"
 #include "common/guestStoreRing.h"
 #include "common/logging/log.h"
@@ -887,7 +888,7 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 				}
 			});
 		}
-		TouchHotPages(result.base, result.size);
+		TouchHotPages(result.base, result.size, 16, request.done != nullptr);
 		DrainPublished();
 		const auto buffer_id = FindBuffer(result.base, result.size);
 		auto&      buffer    = m_slot_buffers[buffer_id];
@@ -979,29 +980,41 @@ void BufferCache::ServeGuestReadbacks(std::span<const GuestReadback> requests) {
 	}
 }
 
-// The hot set: the pages the game reads back every frame (a town of Ghost of Yotei faults about
-// 500 distinct pages per frame). When full, the coldest eighth is evicted at once, so an insert
-// costs O(1) amortized instead of a scan of the whole set.
-static constexpr size_t   MaxHotPages      = 2048;
+// The hot set: the pages the game reads back every frame. Sized for Saros's ~4.6 MiB rotating
+// readbacks (8x capacity and full-read window) to eliminate the 8th-frame hitch, with
+// ProbeHotPages dropping pages the game stops reading over long sessions.
+static Common::EnvSwitch g_hot_pages_max("hot_pages_max", 16384);
+static Common::EnvSwitch g_hot_window("hot_window", 1280);
+static Common::EnvSwitch g_hot_probe("hot_probe", 5);
 static constexpr uint64_t MaxHotTouchPages = 16;
 
-void BufferCache::TouchHotPages(uint64_t vaddr, uint64_t size) {
+void BufferCache::TouchHotPages(uint64_t vaddr, uint64_t size, uint64_t most_pages,
+                                bool guest_read) {
+	const auto limit = guest_read ? std::max<uint64_t>(g_hot_window.Get(), most_pages)
+	                              : std::max(most_pages, MaxHotTouchPages);
 	const auto first = vaddr & ~(CACHING_PAGESIZE - 1u);
 	const auto last  = std::min(Common::AlignUp(vaddr + size, CACHING_PAGESIZE),
-	                            first + MaxHotTouchPages * CACHING_PAGESIZE);
+	                            first + limit * CACHING_PAGESIZE);
 	const auto touch = ++m_hot_touch_sequence;
+	const auto max_pages = std::max<size_t>(g_hot_pages_max.Get(), 64);
 	for (auto page = first; page < last; page += CACHING_PAGESIZE) {
 		if (auto it = m_hot_pages.find(page); it != m_hot_pages.end()) {
 			it->second.touched = touch;
 			it->second.faulted = touch;
+			it->second.unread  = 0;
+			it->second.guest_read &= guest_read;
 			continue;
 		}
-		if (m_hot_pages.size() >= MaxHotPages) {
+		if (m_hot_pages.size() >= max_pages) {
 			EvictColdHotPages(touch);
 		}
-		m_hot_pages.emplace(page, HotPage {.touched = touch,
-		                                   .faulted = touch,
-		                                   .epoch   = std::make_shared<std::atomic<uint64_t>>(0)});
+		m_hot_pages.emplace(page, HotPage {.touched    = touch,
+		                                   .faulted    = touch,
+		                                   .epoch      = std::make_shared<std::atomic<uint64_t>>(0),
+		                                   .guest_read = guest_read});
+		if (guest_read) {
+			m_hot_probe_new.push_back(page);
+		}
 	}
 }
 
@@ -1030,6 +1043,96 @@ void BufferCache::EvictColdHotPages(uint64_t keep) {
 		return true;
 	});
 	m_memory_tracker.SetGpuModifiedReadable(evicted, CACHING_PAGESIZE, false);
+}
+
+void BufferCache::ProbeHotPages() {
+	const auto         seconds = g_hot_probe.Get();
+	const uint64_t     now     = m_gc_tick + 1u;
+	constexpr uint64_t Period  = 8;
+	if (seconds == 0) {
+		m_hot_probe_new.clear();
+		return;
+	}
+	if (now % Period != 0 ||
+	    (m_hot_probe_new.empty() &&
+	     (m_hot_probe_queue.empty() || m_hot_probe_queue.top().first > now))) {
+		return;
+	}
+	const uint64_t     window      = uint64_t {seconds} * 60u;
+	constexpr uint64_t FirstWindow = 2u * 60u;
+	constexpr size_t   MaxNew      = 8192;
+	constexpr size_t   MaxAsked    = 2048;
+	constexpr uint8_t  MaxUnread   = 3;
+	auto&              trim        = m_hot_probe_batch;
+	trim.clear();
+	for (size_t taken = 0; taken < MaxNew && !m_hot_probe_new.empty(); ++taken) {
+		const auto page = m_hot_probe_new.back();
+		m_hot_probe_new.pop_back();
+		if (const auto it = m_hot_pages.find(page);
+		    it != m_hot_pages.end() && it->second.probe_due == 0) {
+			it->second.probe_due = now + FirstWindow;
+			m_hot_probe_queue.emplace(it->second.probe_due, page);
+		}
+	}
+	auto& due_pages = m_hot_probe_due;
+	due_pages.clear();
+	while (due_pages.size() < MaxAsked && !m_hot_probe_queue.empty() &&
+	       m_hot_probe_queue.top().first <= now) {
+		const auto [due, page] = m_hot_probe_queue.top();
+		m_hot_probe_queue.pop();
+		const auto it = m_hot_pages.find(page);
+		if (it == m_hot_pages.end() || it->second.probe_due != due || !it->second.guest_read) {
+			continue;
+		}
+		if (!it->second.trimmed) {
+			it->second.trimmed   = true;
+			it->second.probe_due = now + window;
+			m_hot_probe_queue.emplace(it->second.probe_due, page);
+			trim.push_back(page);
+			continue;
+		}
+		it->second.probe_due = 0;
+		due_pages.push_back(page);
+	}
+	LibKernel::Memory::GuestRangesTouched(due_pages, CACHING_PAGESIZE, m_hot_probe_touched);
+	std::vector<uint64_t> evicted;
+	for (size_t i = 0; i < due_pages.size(); ++i) {
+		const auto page = due_pages[i];
+		const auto it   = m_hot_pages.find(page);
+		auto&      hot  = it->second;
+		if (m_hot_probe_touched[i] != 0) {
+			hot.unread  = 0;
+			hot.stretch = static_cast<uint8_t>(std::min(hot.stretch + 1, 3));
+			trim.push_back(page);
+		} else {
+			hot.stretch = 0;
+			if (++hot.unread >= MaxUnread) {
+				hot.epoch->fetch_add(1, std::memory_order_acq_rel);
+				evicted.push_back(page);
+				m_hot_pages.erase(it);
+				continue;
+			}
+		}
+		hot.probe_due = now + (window << hot.stretch);
+		m_hot_probe_queue.emplace(hot.probe_due, page);
+	}
+	if (!evicted.empty()) {
+		m_memory_tracker.SetGpuModifiedReadable(evicted, CACHING_PAGESIZE, false);
+	}
+	std::ranges::sort(trim);
+	trim.erase(std::unique(trim.begin(), trim.end()), trim.end());
+	for (size_t i = 0; i < trim.size();) {
+		size_t end = i + 1;
+		while (end < trim.size() && trim[end] == trim[end - 1] + CACHING_PAGESIZE) {
+			++end;
+		}
+		if (!LibKernel::Memory::TrimGuestPages(trim[i], (end - i) * CACHING_PAGESIZE)) {
+			for (size_t page = i; page < end; ++page) {
+				(void)LibKernel::Memory::TrimGuestPages(trim[page], CACHING_PAGESIZE);
+			}
+		}
+		i = end;
+	}
 }
 
 void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
@@ -2116,6 +2219,7 @@ bool BufferCache::ConsumeCpuModified(uint64_t vaddr, uint64_t size) {
 void BufferCache::RunGarbageCollector() {
 	ProbeBdaReaders();
 	KeepAccessedBdaBuffers();
+	ProbeHotPages();
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		UpdateGcMarks();

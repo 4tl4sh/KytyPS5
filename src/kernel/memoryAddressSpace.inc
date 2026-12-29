@@ -10,7 +10,10 @@ static constexpr uint64_t HOST_USER_MIN            = 0x7000000000ull;
 static constexpr uint64_t HOST_SYSTEM_RESERVED_MAX = 0x0fffffffffull;
 static constexpr uint64_t HOST_USER_MIN            = 0x1000000000ull;
 #endif
-static constexpr uint64_t HOST_USER_MAX = 0xfbffffffffull;
+// (Lower with DLSS or frame generation asked for: common/driverAddressSpace.h.)
+static uint64_t HostUserMax() noexcept {
+	return Common::DriverAddressSpace::Base() - 1u;
+}
 
 static bool GuestFreeRangeContains(uint64_t base, uint64_t range_size, uint64_t candidate,
                                    uint64_t size) {
@@ -782,7 +785,7 @@ public:
 		auto addr = FindFreeAligned(HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_MANAGED_MAX + 1u,
 		                            PageSize(), PageSize());
 		if (addr == 0) {
-			addr = FindFreeAligned(HOST_USER_MIN, HOST_USER_MAX + 1u, PageSize(), PageSize());
+			addr = FindFreeAligned(HOST_USER_MIN, HostUserMax() + 1u, PageSize(), PageSize());
 		}
 		if (addr == 0) {
 			LOGF_COLOR(Log::Color::Red,
@@ -833,9 +836,30 @@ private:
 
 	bool ProtectMappedUnlocked(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
 		const auto end = vaddr + size;
-		auto       it  = m_mapped.upper_bound(vaddr);
+		// The mapping this thread's last call found, until the mappings change (they change under
+		// the lock the caller holds, exclusively): a range inside it is protected as the walk
+		// below would protect it, which finds that mapping and only it, without the walk of the
+		// tree of some thousands of mappings. The GPU thread's trackers ask for about a thousand
+		// protections a frame, mostly of pages in the mapping they asked for last.
+		struct LastMapped {
+			const void* space      = nullptr;
+			uint64_t    generation = 0;
+			uint64_t    begin      = 0;
+			uint64_t    end        = 0;
+		};
+		thread_local LastMapped last;
+		const auto generation = m_mapped_generation.load(std::memory_order_relaxed);
+		if (size != 0 && last.space == this && last.generation == generation &&
+		    vaddr >= last.begin && end <= last.end) {
+			return VirtualMemory::Protect(vaddr, size, mode);
+		}
+		auto it = m_mapped.upper_bound(vaddr);
 		if (it != m_mapped.begin()) {
 			--it;
+		}
+		if (size != 0 && it != m_mapped.end() && it->second.vaddr <= vaddr &&
+		    end <= it->second.vaddr + it->second.size) {
+			last = {this, generation, it->second.vaddr, it->second.vaddr + it->second.size};
 		}
 		for (; it != m_mapped.end() && it->second.vaddr < end; ++it) {
 			const auto& region      = it->second;
@@ -982,7 +1006,7 @@ private:
 	void ReserveGuestRegions() {
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
-		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
+		    {HOST_USER_MIN, HostUserMax() + 1u},
 		    {kExtendedMemoryBase, kExtendedMemoryBase + kExtendedMemorySize},
 		}};
 

@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <semaphore>
 #include <span>
 #include <utility>
@@ -455,11 +456,27 @@ private:
 		// it was recorded at; 0 when none was recorded.
 		uint64_t download_tick  = 0;
 		uint64_t download_epoch = 0;
+		// Hot-page working-set probe (ProbeHotPages).
+		uint64_t probe_due  = 0;
+		bool     guest_read = false;
+		bool     trimmed    = false;
+		uint8_t  unread     = 0;
+		uint8_t  stretch    = 0;
 	};
-	void                        TouchHotPages(uint64_t vaddr, uint64_t size);
+	void                        TouchHotPages(uint64_t vaddr, uint64_t size,
+	                                          uint64_t most_pages = 16, bool guest_read = false);
 	// Drops the coldest eighth of the hot set; pages touched at `keep` stay.
 	void                        EvictColdHotPages(uint64_t keep);
+	// Drops hot pages the guest no longer reads (Windows working-set probe, KYTY_HOT_PROBE).
+	void                        ProbeHotPages();
 	std::vector<uint64_t>       m_hot_eviction_scratch;
+	using HotProbeEntry = std::pair<uint64_t, uint64_t>;
+	std::priority_queue<HotProbeEntry, std::vector<HotProbeEntry>, std::greater<>>
+	                      m_hot_probe_queue;
+	std::vector<uint64_t> m_hot_probe_new;
+	std::vector<uint64_t> m_hot_probe_due;
+	std::vector<uint64_t> m_hot_probe_batch;
+	std::vector<uint8_t>  m_hot_probe_touched;
 	// A synchronous readback of a range whose GPU-dirty bytes all sit on hot pages with a
 	// submitted, still valid asynchronous download waits for those downloads to publish
 	// instead of submitting a copy of its own and waiting for the whole GPU tail.
@@ -504,8 +521,8 @@ private:
 		uint64_t address;
 		uint64_t size;
 		uint64_t sequence;
-		// The consumer read the range on the host the last time (NoteWatchedRead).
-		bool read_on_host = true;
+		// Counts as read on the GPU until its consumer reports a read on the host.
+		bool read_on_host = false;
 	};
 	// Sorted by address; no range is larger than m_watched_max_size.
 	std::vector<WatchedRange>                         m_watched_ranges;

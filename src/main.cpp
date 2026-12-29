@@ -1,10 +1,12 @@
 #include "common/archive.h"
+#include "common/assert.h"
 #include "common/common.h"
 #include "common/file.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "emulator.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListTool.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -14,6 +16,125 @@
 #include <magic_enum.hpp>
 #include <string_view>
 #include <vector>
+
+#if defined(KYTY_MIMALLOC)
+#include <atomic>
+#include <cstdlib>
+#include <malloc.h>
+#include <mimalloc.h>
+#include <new>
+#include <windows.h> // IWYU pragma: keep
+
+// The executable's operator new/delete (this translation unit only; after the Demon's Souls
+// fork's d36975759): mimalloc's, or with KYTY_MIMALLOC=0 the CRT heap's, chosen at the first
+// allocation from the environment and kept for the process (a block is always freed by the heap
+// that made it). The allocations of the drivers and of the other modules stay on the process
+// heap.
+//
+// The shader recompiler allocates a node for every value of a program and frees them all again:
+// a third of a translating thread's time was the CRT heap, and with many threads at it the heap
+// was what limited them (12,400 programs in 22 s on 28 threads, where eight make them in 59).
+// The thread that feeds the GPU spends 2 to 3% of its time in the same heap.
+//
+// mimalloc keeps what it frees for longer than the CRT heap does (the Demon's Souls fork
+// measured 2 to 3.6 GB more private memory over a long session, 637343ec6), so without the
+// variable it is taken only on a PC with MimallocMinRamGiB of physical memory or more: a PC with
+// 32 GB (Windows reports about 31.9 GiB) has it, one with 16 or 24 GB keeps the CRT heap.
+// Nothing on this path may allocate: it runs inside the first operator new. The variable is
+// read before main, so it has to be set by whatever starts the emulator.
+constexpr unsigned long long MimallocMinRamGiB = 28;
+// -1: not chosen yet; 0: the CRT heap, asked for; 1: the CRT heap, for this PC's memory;
+// 2: mimalloc, asked for; 3: mimalloc.
+static std::atomic<int> g_kyty_heap {-1};
+static int              KytyHeapChoice() noexcept {
+    if (const int chosen = g_kyty_heap.load(std::memory_order_acquire); chosen >= 0) {
+        return chosen;
+    }
+    int         choice = 3;
+    const char* value  = std::getenv("KYTY_MIMALLOC");
+    if (value != nullptr && value[0] != '\0') {
+        choice = value[0] != '0' ? 2 : 0;
+    } else {
+        MEMORYSTATUSEX memory {};
+        memory.dwLength = sizeof(memory);
+        if (GlobalMemoryStatusEx(&memory) != 0 && memory.ullTotalPhys < (MimallocMinRamGiB << 30u)) {
+            choice = 1;
+        }
+    }
+    // (Two threads at their first allocation: the first choice stands for both.)
+    int expected = -1;
+    if (!g_kyty_heap.compare_exchange_strong(expected, choice, std::memory_order_acq_rel)) {
+        return expected;
+    }
+    return choice;
+}
+static bool KytyMimalloc() noexcept {
+	return KytyHeapChoice() >= 2;
+}
+static void* KytyAlloc(std::size_t size) noexcept {
+	return KytyMimalloc() ? mi_malloc(size) : std::malloc(size == 0 ? 1 : size);
+}
+static void* KytyAllocAligned(std::size_t size, std::align_val_t align) noexcept {
+	return KytyMimalloc() ? mi_malloc_aligned(size, static_cast<std::size_t>(align))
+	                      : _aligned_malloc(size == 0 ? 1 : size, static_cast<std::size_t>(align));
+}
+static void KytyFree(void* p) noexcept {
+	if (KytyMimalloc()) {
+		mi_free(p);
+	} else {
+		std::free(p);
+	}
+}
+static void KytyFreeAligned(void* p) noexcept {
+	if (KytyMimalloc()) {
+		mi_free(p);
+	} else {
+		_aligned_free(p);
+	}
+}
+// (An allocation that fails ends the process, as an uncaught std::bad_alloc would.)
+static void* KytyNew(std::size_t size) {
+	if (void* p = KytyAlloc(size)) {
+		return p;
+	}
+	std::abort();
+}
+static void* KytyNewAligned(std::size_t size, std::align_val_t align) {
+	if (void* p = KytyAllocAligned(size, align)) {
+		return p;
+	}
+	std::abort();
+}
+
+void* operator new(std::size_t size) { return KytyNew(size); }
+void* operator new[](std::size_t size) { return KytyNew(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return KytyAlloc(size); }
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return KytyAlloc(size); }
+void* operator new(std::size_t size, std::align_val_t align) { return KytyNewAligned(size, align); }
+void* operator new[](std::size_t size, std::align_val_t align) { return KytyNewAligned(size, align); }
+void* operator new(std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+	return KytyAllocAligned(size, align);
+}
+void* operator new[](std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+	return KytyAllocAligned(size, align);
+}
+void operator delete(void* p) noexcept { KytyFree(p); }
+void operator delete[](void* p) noexcept { KytyFree(p); }
+void operator delete(void* p, std::size_t) noexcept { KytyFree(p); }
+void operator delete[](void* p, std::size_t) noexcept { KytyFree(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { KytyFree(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { KytyFree(p); }
+void operator delete(void* p, std::align_val_t) noexcept { KytyFreeAligned(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { KytyFreeAligned(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { KytyFreeAligned(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { KytyFreeAligned(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept {
+	KytyFreeAligned(p);
+}
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept {
+	KytyFreeAligned(p);
+}
+#endif
 
 #if defined(KYTY_PGO_GENERATE)
 #include <chrono>
@@ -114,7 +235,12 @@ static void PrintUsage() {
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
 	         "                                       DLSS, or FSR. Default: Linear.\n");
-	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
+	::printf("  --upscaler <value>                   The same; without --trinity DLSS makes the\n"
+	         "                                       picture in place of the upscaler of an Unreal\n"
+	         "                                       Engine 5 title (Saros).\n");
+	::printf("  --dlss-folder <folder>               DLSS model folder (nvngx_dlss.dll). Default:\n"
+	         "                                       NVIDIA's Streamline runtime, where it is found\n"
+	         "                                       for frame generation.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
@@ -341,6 +467,21 @@ static void PrintUsage() {
 	    "                                       inputs that held it, the most held first;\n"
 	    "                                       --min-sources drops the entries fewer inputs\n"
 	    "                                       held. Must come first.\n");
+	::printf(
+	    "  --unreal-cvar <name>=<number>        Unreal Engine titles: set a console variable of\n"
+	    "                                       the running game (float and int variables that\n"
+	    "                                       the engine reads as it runs), and keep it set.\n"
+	    "                                       Repeatable. <name>=x<factor>: the title's own\n"
+	    "                                       value times the factor.\n"
+	    "  --unreal-render-scale <percent>      Unreal Engine titles: the size the 3D is rendered\n"
+	    "                                       at, in percent of the title's own (its screen\n"
+	    "                                       percentage and dynamic resolution bounds); the\n"
+	    "                                       title's upscaler still makes the output's picture.\n"
+	    "  --upscaler-render-percent <number>   With --upscaler DLSS in place of an Unreal Engine\n"
+	    "                                       title's upscaler: the 3D at this one size, in\n"
+	    "                                       percent of the output's (no dynamic resolution).\n"
+	    "                                       DLSS's modes: 33.3333 (ultra performance), 50, 58,\n"
+	    "                                       66.6667 (quality). Not applied when DLSS is absent.\n");
 	::printf("  --serialize-dispatches               Order every guest compute dispatch after the\n"
 	         "                                       previous one, also where the guest sends no\n"
 	         "                                       flush between them.\n");
@@ -730,9 +871,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid in-place readbacks: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--pssr-upscaler") {
+		} else if (arg == "--pssr-upscaler" || arg == "--upscaler") {
 			if (!ParseEnum(value, options.config.pssr_upscaler)) {
-				::printf("invalid PSSR upscaler: %s\n", value.c_str());
+				::printf("invalid upscaler: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--dlss-folder") {
@@ -793,6 +934,35 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 			options.config.export_pipeline_list = Common::PathFromUtf8(value);
 		} else if (arg == "--import-pipeline-list") {
 			options.config.import_pipeline_list = Common::PathFromUtf8(value);
+		} else if (arg == "--unreal-cvar") {
+			options.config.unreal_cvars.push_back(value);
+		} else if (arg == "--unreal-render-scale") {
+			uint32_t percent = 0;
+			if (!ParseUint32(value, percent) || percent < 10u || percent > 200u) {
+				::printf("invalid render scale (10-200 percent): %s\n", value.c_str());
+				return false;
+			}
+			if (percent != 100u) {
+				for (const char* name: {"r.DynamicRes.MinScreenPercentage",
+				                        "r.DynamicRes.MaxScreenPercentage", "r.ScreenPercentage"}) {
+					options.config.unreal_cvars.push_back(
+					    std::string(name) + "=x" +
+					    std::to_string(static_cast<double>(percent) / 100.0));
+				}
+			}
+		} else if (arg == "--upscaler-render-percent") {
+			char*        end     = nullptr;
+			const double percent = std::strtod(value.c_str(), &end);
+			if (end == value.c_str() || *end != '\0' || !(percent >= 10.0 && percent <= 100.0)) {
+				::printf("invalid render percent (10-100): %s\n", value.c_str());
+				return false;
+			}
+			// (Set only while the upscaler makes the picture: kernel/unrealCvars.h.)
+			for (const char* name: {"r.DynamicRes.MinScreenPercentage",
+			                        "r.DynamicRes.MaxScreenPercentage", "r.ScreenPercentage"}) {
+				options.config.unreal_cvars.push_back(std::string("upscaler?") + name + "=" +
+				                                      value);
+			}
 		} else if (arg == "--command-buffer-dump-folder") {
 			options.config.command_buffer_dump_folder = Common::PathFromUtf8(value);
 		} else if (arg == "--printf-direction") {
@@ -852,6 +1022,23 @@ static int Main(int argc, char* argv[]) {
 		return 0;
 	}
 
+#if defined(KYTY_MIMALLOC)
+	// The heap this process's operator new/delete took (fixed at the first allocation), and why.
+	switch (KytyHeapChoice()) {
+		case 0: std::printf("Heap: the CRT heap (KYTY_MIMALLOC=0)\n"); break;
+		case 1:
+			std::printf("Heap: the CRT heap (less than %llu GiB of physical memory; KYTY_MIMALLOC=1 "
+			            "takes mimalloc all the same)\n",
+			            MimallocMinRamGiB);
+			break;
+		default:
+			std::printf("Heap: mimalloc %d.%d.%d (vendored)%s\n", MI_MALLOC_VERSION / 10000,
+			            MI_MALLOC_VERSION / 100 % 100, MI_MALLOC_VERSION % 100,
+			            KytyHeapChoice() == 2 ? " (KYTY_MIMALLOC=1)" : "");
+			break;
+	}
+#endif
+
 	Run(options);
 
 	return 0;
@@ -859,7 +1046,67 @@ static int Main(int argc, char* argv[]) {
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
+// NVIDIA's driver compresses the pipelines it compiles with a dictionary that it trains once a
+// process has made a few hundred of them and keeps in its shader disk cache; it reads the entries
+// of a pipeline cache file only with the dictionary its disk cache holds at that time. In the
+// driver's default disk cache, which every program shares, that dictionary changes behind the
+// emulator's back (another data folder's precompile, another game), and the title's pipeline
+// cache then holds entries the driver keeps but no longer provides: every pipeline is compiled
+// again at its first use (the "stale entries" of DriverCacheHistory). So the driver gets a disk
+// cache of this data folder's own, next to the pipeline caches it belongs to, for the precompile
+// and the game alike: what trains and holds the dictionary is then only what reads it. An
+// environment that names a disk cache keeps it. Must run before the driver is loaded.
+static void UsePrivateDriverDiskCache() {
+    constexpr const wchar_t* Name = L"__GL_SHADER_DISK_CACHE_PATH";
+    if (const wchar_t* given = _wgetenv(Name); given != nullptr && given[0] != L'\0') {
+        return;
+    }
+    std::error_code error;
+    const auto path = std::filesystem::current_path(error) / "_PipelineCache" / "nvidia";
+    if (error) {
+        return;
+    }
+    std::filesystem::create_directories(path, error);
+    if (!error) {
+        (void)_wputenv_s(Name, path.c_str());
+    }
+}
+
+// With frame generation, leave out other programs' implicit Vulkan layers (Steam, Epic, RTSS,
+// OBS) by default so they do not sit between NVIDIA Streamline and the driver. KYTY_VULKAN_LAYERS=1
+// keeps them; =0 leaves them out without frame generation too.
+static void LeaveOutForeignVulkanLayers() {
+    const wchar_t* choice           = _wgetenv(L"KYTY_VULKAN_LAYERS");
+    const wchar_t* frame_generation = _wgetenv(L"KYTY_FRAMEGEN");
+    const bool     chosen           = choice != nullptr && choice[0] != L'\0';
+    const bool     leave_out =
+        chosen ? _wtoi(choice) == 0 : frame_generation != nullptr && _wtoi(frame_generation) > 0;
+    const auto given = [](const wchar_t* name) {
+        const wchar_t* value = _wgetenv(name);
+        return value != nullptr && value[0] != L'\0';
+    };
+    if (!leave_out || given(L"VK_LOADER_LAYERS_DISABLE") || given(L"VK_LOADER_LAYERS_ALLOW")) {
+        return;
+    }
+    (void)_wputenv_s(L"VK_LOADER_LAYERS_DISABLE", L"~implicit~");
+    (void)_wputenv_s(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_NV_*,VK_LAYER_AMD_*,VK_LAYER_INTEL_*");
+    (void)_wputenv_s(L"KYTY_VULKAN_LAYERS_LEFT_OUT", L"1");
+}
+
 int wmain(int argc, wchar_t* argv[]) {
+    Common::RegisterQuickExit();
+    LeaveOutForeignVulkanLayers();
+    // (Before the options are read: nothing may map memory first. operator new may have, with
+    // mimalloc: its arenas are asked for at 2 TiB and above, outside the driver's room under
+    // 1 TiB and below the guest's extended memory at 8 TiB.)
+    bool dlss = false;
+    for (int index = 1; index + 1 < argc; index++) {
+        dlss = dlss || ((wcscmp(argv[index], L"--upscaler") == 0 ||
+                         wcscmp(argv[index], L"--pssr-upscaler") == 0) &&
+                        _wcsicmp(argv[index + 1], L"DLSS") == 0);
+    }
+    Libs::Graphics::FrameGen::HoldDriverAddressSpace(dlss);
+    UsePrivateDriverDiskCache();
     std::vector<std::string> utf8_args;
     utf8_args.reserve(static_cast<size_t>(argc));
 

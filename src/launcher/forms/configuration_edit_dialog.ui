@@ -371,34 +371,81 @@
              <layout class="QFormLayout" name="pssrLayout">
               <item row="0" column="0">
                <widget class="QLabel" name="label_pssr_upscaler">
-                <property name="text"><string>PSSR upscaler:</string></property>
+                <property name="text"><string>Upscaler:</string></property>
                </widget>
               </item>
               <item row="0" column="1">
                <widget class="QComboBox" name="comboBox_pssr_upscaler">
-                <property name="toolTip"><string>DLSS needs an NVIDIA RTX GPU</string></property>
+                <property name="toolTip"><string>DLSS needs an NVIDIA RTX GPU; works for PS5 Pro PSSR and in place of Unreal Engine titles' upscaler (e.g. Saros). FSR requires PS5 Pro mode on Windows.</string></property>
                </widget>
               </item>
               <item row="1" column="0">
+               <widget class="QLabel" name="label_dlss_render_preset">
+                <property name="text"><string>DLSS render scale:</string></property>
+               </widget>
+              </item>
+              <item row="1" column="1">
+               <widget class="QComboBox" name="comboBox_dlss_render_preset">
+                <property name="toolTip"><string>Fixed 3D render scale for DLSS in place of an Unreal Engine title's upscaler (Quality 67%, Balanced 58%, Performance 50%, UltraPerformance 33%), or Auto to keep the game's dynamic scale.</string></property>
+               </widget>
+              </item>
+              <item row="2" column="0">
                <widget class="QLabel" name="label_dlss_folder">
                 <property name="text"><string>DLSS model folder:</string></property>
                </widget>
               </item>
-              <item row="1" column="1">
-               <widget class="MandatoryLineEdit" name="lineEdit_dlss_folder">
-                <property name="toolTip"><string>Folder with nvngx_dlss.dll (Windows) or libnvidia-ngx-dlss.so.* (Linux)</string></property>
+              <item row="2" column="1">
+               <widget class="QLineEdit" name="lineEdit_dlss_folder">
+                <property name="toolTip"><string>Folder with nvngx_dlss.dll (Windows) or libnvidia-ngx-dlss.so.* (Linux). Optional on Windows if the Streamline folder already contains nvngx_dlss.dll.</string></property>
+                <property name="placeholderText"><string>Optional if Streamline folder has nvngx_dlss.dll</string></property>
                 <property name="clearButtonEnabled"><bool>true</bool></property>
                </widget>
               </item>
-              <item row="2" column="0">
+              <item row="3" column="0">
                <widget class="QLabel" name="label_fsr_folder">
                 <property name="text"><string>FSR folder:</string></property>
                </widget>
               </item>
-              <item row="2" column="1">
+              <item row="3" column="1">
                <widget class="MandatoryLineEdit" name="lineEdit_fsr_folder">
                 <property name="toolTip"><string>Folder with amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (AMD FidelityFX SDK 2.4 or later)</string></property>
                 <property name="clearButtonEnabled"><bool>true</bool></property>
+               </widget>
+              </item>
+              <item row="4" column="0">
+               <widget class="QLabel" name="label_frame_generation">
+                <property name="text"><string>DLSS Frame Generation:</string></property>
+               </widget>
+              </item>
+              <item row="4" column="1">
+               <widget class="QComboBox" name="comboBox_frame_generation">
+                <property name="toolTip"><string>NVIDIA Streamline DLSS-G frame generation on Windows (RTX 40+: 2x; RTX 50+: up to 6x). Requires NVIDIA Streamline runtime DLLs.</string></property>
+               </widget>
+              </item>
+              <item row="5" column="0">
+               <widget class="QLabel" name="label_streamline_folder">
+                <property name="text"><string>Streamline folder:</string></property>
+               </widget>
+              </item>
+              <item row="5" column="1">
+               <widget class="QLineEdit" name="lineEdit_streamline_folder">
+                <property name="toolTip"><string>Folder containing NVIDIA Streamline runtime DLLs (sl.interposer.dll, sl.dlss_g.dll, nvngx_dlss.dll). Leave empty to auto-detect a 'streamline' folder next to kyty_emulator.exe.</string></property>
+                <property name="placeholderText"><string>Optional (defaults to streamline/ next to emulator)</string></property>
+                <property name="clearButtonEnabled"><bool>true</bool></property>
+               </widget>
+              </item>
+              <item row="6" column="0">
+               <widget class="QLabel" name="label_unreal_render_scale">
+                <property name="text"><string>Unreal 3D render scale:</string></property>
+               </widget>
+              </item>
+              <item row="6" column="1">
+               <widget class="QSpinBox" name="spinBox_unreal_render_scale">
+                <property name="toolTip"><string>Unreal Engine titles: scale internal 3D rendering resolution (10-200%, 100% = game default). Overridden when a fixed DLSS render scale preset is chosen.</string></property>
+                <property name="suffix"><string> %</string></property>
+                <property name="minimum"><number>10</number></property>
+                <property name="maximum"><number>200</number></property>
+                <property name="value"><number>100</number></property>
                </widget>
               </item>
              </layout>
