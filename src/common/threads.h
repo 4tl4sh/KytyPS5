@@ -37,6 +37,9 @@ bool RaiseCurrentThreadPriority();
 // placement on efficiency cores for that reason, timer resolution kept). Returns whether the
 // system accepted it; false on other platforms.
 bool DisablePowerThrottling();
+// Keeps the calling thread on efficiency cores of a hybrid CPU (when >= 8 efficiency CPUs exist),
+// leaving performance cores for the guest and GPU threads.
+bool PinCurrentThreadToEfficiencyCpus();
 // The logical processor the calling thread runs on, its efficiency class (a higher class is a
 // faster core; every core has class 0 on CPUs with one kind of core) and the highest class of
 // the system. processor is -1 where the platform cannot tell.

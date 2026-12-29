@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/envSwitch.h"
 #include "common/file.h"
 #include "common/gpuTiming.h"
 #include "common/logging/log.h"
@@ -754,6 +755,10 @@ struct PipelineCache::ProgramCache {
 
 	void PreparationWorker() {
 		Common::Thread::LowerCurrentThreadPriority();
+		static Common::EnvSwitch g_background_ecores("background_ecores", 1);
+		if (g_background_ecores.On()) {
+			(void)Common::Thread::PinCurrentThreadToEfficiencyCpus();
+		}
 		auto&            state = *preparation;
 		std::unique_lock lock(state.mutex);
 		for (;;) {
@@ -2831,9 +2836,10 @@ void PipelineCache::UpdateListRun() {
 void PipelineCache::QueuePrecompile(uint32_t thread_count, bool with_created, bool with_recorded) {
 	EXIT_IF(thread_count == 0);
 	if (m_precompile_queue == nullptr) {
-		// Next to a running guest the builds yield to it.
-		m_precompile_queue =
-		    std::make_unique<ProgramPrecompileQueue>(thread_count, !m_precompile_only);
+		static Common::EnvSwitch g_background_ecores("background_ecores", 1);
+		// Next to a running guest the builds yield to it and keep to efficiency cores when available.
+		m_precompile_queue = std::make_unique<ProgramPrecompileQueue>(
+		    thread_count, !m_precompile_only, !m_precompile_only && g_background_ecores.On());
 	}
 	auto&           progress = m_precompile_progress;
 	std::lock_guard lock(m_list_mutex);
