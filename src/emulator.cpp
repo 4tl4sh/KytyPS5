@@ -16,6 +16,7 @@
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "kernel/unrealCvars.h"
 #include "kytyGitVersion.h"
 #include "libs/agc.h"
 #include "libs/audio.h"
@@ -112,6 +113,8 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::Controller::Lifecycle>();
 	subsystems.Initialize<Libs::Audio::Lifecycle>();
 	subsystems.Initialize<Libs::Graphics::Lifecycle>();
+	// --unreal-cvar / --unreal-render-scale: apply console variables once the title runs.
+	Libs::LibKernel::UnrealCvars::Start(Config::UnrealCvars());
 }
 
 static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = false,

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace Common {
 class FaultReportLines;
@@ -178,6 +179,18 @@ void                   SettleLabelAccess(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
 // The mapped size from vaddr, at most size; 0 when vaddr itself is unmapped.
 [[nodiscard]] uint64_t MappedRangeSize(uint64_t vaddr, uint64_t size);
+// The guest mapping that holds `vaddr`, or the first one after it: [*start, *end). False when
+// there is none.
+[[nodiscard]] bool NextMappedRange(uint64_t vaddr, uint64_t* start, uint64_t* end);
+// The addresses in [from, to) of the guest's mappings where `pattern` stands, at multiples of
+// `align`, at most `limit` of them, ascending. Read through the backing store, backed pages only.
+[[nodiscard]] std::vector<uint64_t> FindInBacking(std::span<const uint8_t> pattern, uint64_t align,
+                                                  size_t limit, uint64_t from = 0,
+                                                  uint64_t  to            = UINT64_MAX,
+                                                  uint64_t* scanned_bytes = nullptr);
+// A store of the host into the guest's memory as the guest's CPU would make it: invalidates
+// renderer caches first, then writes through the backing store.
+bool                   StoreGuestBytes(uint64_t vaddr, const void* data, uint64_t size);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
