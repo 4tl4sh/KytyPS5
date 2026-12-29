@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -513,6 +514,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
+	std::optional<FrameGen::UpscalerPass> upscaler_pass;
+	if (FrameGen::CapturesInputs()) {
+		const uint32_t groups[] {thread_group_x, thread_group_y, thread_group_z};
+		FrameGen::FindInputs(program.shader_hash, resources, bindings, groups);
+		upscaler_pass = FrameGen::FindUpscalerPass(resources, program.info.images, bindings);
+	}
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
@@ -596,8 +603,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	NoteBindless(noted);
 	const auto bound = BoundBufferRanges(program, bindings);
 	buffer.Note(vk_buffer, noted, &bound);
-	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
-	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+	const bool upscaler_instead = upscaler_pass && SkipsGamePass(*upscaler_pass);
+	if (upscaler_instead) {
+	} else if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+	           group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -620,6 +629,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
+	}
+	if (FrameGen::CapturesInputs()) {
+		FrameGen::CaptureInputs(m_context.GetGraphics(), m_context.GetTextureCache(), buffer);
+		if (upscaler_pass) {
+			UpscaleGameFrame(buffer, bindings, *upscaler_pass, program.shader_hash,
+			                 upscaler_instead);
+		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	// The guest clears color metadata with compute; the texture cache reads the clear code

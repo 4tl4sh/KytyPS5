@@ -13,7 +13,9 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/subgroupPlan.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/host_gpu/vulkanRecording.h"
@@ -24,6 +26,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "kernel/memory.h"
+#include "kernel/unrealCvars.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
@@ -32,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
@@ -538,6 +542,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
+	// Frame generation: Streamline enables VK_NV_low_latency2 (Reflex) without the present-id
+	// extension it requires; current drivers then refuse the device.
+	const bool present_id = FrameGen::Requested() && add(VK_KHR_PRESENT_ID_EXTENSION_NAME);
 	physical_device.getFeatures2(&supported2);
 	const bool barycentric_supported = barycentric.fragmentShaderBarycentric == VK_TRUE;
 	const bool ray_query_enabled =
@@ -944,9 +951,55 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
 	}
 
+	vk::PhysicalDevicePresentIdFeaturesKHR present_id_feature {.presentId = VK_TRUE};
+	if (present_id) {
+		auto& info               = create.get<vk::DeviceCreateInfo>();
+		present_id_feature.pNext = const_cast<void*>(info.pNext);
+		info.pNext               = &present_id_feature;
+	}
+
+	const std::string frame_gen_problem = FrameGen::SupportProblem(physical_device);
+	FrameGen::ReleaseDriverAddressSpace();
+	constexpr double GiB       = 1024.0 * 1024.0 * 1024.0;
+	const auto       space     = FrameGen::MeasureDriverAddressSpace();
+	const auto       room_text = [&](const FrameGen::DriverSpace& s) {
+		return fmt::format("{:.2f} GB free above the guest's ceiling (largest block {:.2f} GB), "
+		                   "{:.2f} GB free under it (largest {:.2f} GB)",
+		                   static_cast<double>(s.free_top) / GiB,
+		                   static_cast<double>(s.largest_top) / GiB,
+		                   static_cast<double>(s.free_below) / GiB,
+		                   static_cast<double>(s.largest_below) / GiB);
+	};
+	if (space.asked) {
+		LOGF("Address space below 1 TB before the device: %s; %.2f of %.0f GB were kept aside "
+		     "since the start\n",
+		     room_text(space).c_str(), static_cast<double>(space.held) / GiB,
+		     static_cast<double>(space.room) / GiB);
+	}
+	LOGF("Creating the Vulkan device%s%s\n",
+	     FrameGen::Requested() ? " through NVIDIA Streamline" : "",
+	     Config::GetPssrUpscaler() == Config::PssrUpscaler::DLSS ? ", with DLSS upscaling asked for"
+	                                                             : "");
 	vk::Device device = nullptr;
-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
-	                     "vkCreateDevice");
+	if (const auto result = physical_device.createDevice(&create.get(), nullptr, &device);
+	    result != vk::Result::eSuccess && FrameGen::Requested()) {
+		EXIT("Could not create the Vulkan device with DLSS frame generation (NVIDIA Streamline), "
+		     "%s%s%s: start without frame generation. KYTY_FRAMEGEN_VERBOSE=1 logs why the driver "
+		     "refused it. Address space below 1 TB before the call: %s; %.2f of %.0f GB kept aside "
+		     "since the start.\n",
+		     vk::to_string(result).c_str(), frame_gen_problem.empty() ? "" : ": ",
+		     frame_gen_problem.c_str(), room_text(space).c_str(),
+		     static_cast<double>(space.held) / GiB, static_cast<double>(space.room) / GiB);
+	} else {
+		RequireVulkanSuccess(result, "vkCreateDevice");
+	}
+	if (space.asked) {
+		const auto after = FrameGen::MeasureDriverAddressSpace();
+		LOGF("Address space below 1 TB after the device: %s; the call took %.2f GB above the "
+		     "ceiling\n",
+		     room_text(after).c_str(),
+		     (static_cast<double>(space.free_top) - static_cast<double>(after.free_top)) / GiB);
+	}
 	return device;
 }
 
@@ -995,6 +1048,16 @@ static void VulkanGetExtensions(VulkanExtensions& r) {
 	for (const auto& l: r.available_layers) {
 		LOGF("Vulkan available layer: %s, specVersion = %u, implVersion = %u, %s\n",
 		     l.layerName.data(), l.specVersion, l.implementationVersion, l.description.data());
+	}
+	if (const char* disabled = std::getenv("VK_LOADER_LAYERS_DISABLE");
+	    disabled != nullptr && disabled[0] != '\0') {
+		const char* allowed = std::getenv("VK_LOADER_LAYERS_ALLOW");
+		const bool  own     = std::getenv("KYTY_VULKAN_LAYERS_LEFT_OUT") != nullptr;
+		LOGF("Vulkan layers left out: VK_LOADER_LAYERS_DISABLE=%s, VK_LOADER_LAYERS_ALLOW=%s (%s)\n",
+		     disabled, allowed != nullptr ? allowed : "",
+		     own ? "set by the emulator: other programs' overlays and capture hooks; "
+		           "KYTY_VULKAN_LAYERS=1 keeps them"
+		         : "from the environment");
 	}
 
 	if (r.enable_validation_layers && !HasLayer(r.available_layers, kValidationLayer)) {
@@ -1289,6 +1352,7 @@ void WindowContext::CreateVulkan() {
 
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+	FrameGen::BypassCommandHooks(graphic_ctx.device);
 	{
 		// Before the recording thread takes the command entries: the probe records on this thread.
 		const auto decision = DecideMeshLayerWindows(
@@ -1316,9 +1380,15 @@ void WindowContext::CreateVulkan() {
 	LOGF("Vulkan recording thread: %s\n", VulkanRecording::Installed() ? "on" : "off");
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
+	FrameGen::OnDevice(graphic_ctx.instance, graphic_ctx.physical_device, graphic_ctx.device);
 	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
 	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	// Without PSSR (base mode) the upscaler takes the place of the game's own.
+	if (!Config::Ps5ProEnabled() && Upscaler::Enabled()) {
+		FrameGen::CaptureForUpscaler();
+		LibKernel::UnrealCvars::WithUpscaler();
+	}
 	submitter             = std::make_unique<QueueSubmitter>(graphic_ctx);
 	graphic_ctx.submitter = submitter.get();
 

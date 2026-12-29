@@ -1,10 +1,12 @@
 #include "common/archive.h"
+#include "common/assert.h"
 #include "common/common.h"
 #include "common/file.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "emulator.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineListTool.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -114,7 +116,12 @@ static void PrintUsage() {
 	         "                                       supported titles. Default: off.\n");
 	::printf("  --pssr-upscaler <value>              With --trinity, upscale PSSR with Linear,\n"
 	         "                                       DLSS, or FSR. Default: Linear.\n");
-	::printf("  --dlss-folder <folder>               DLSS model folder.\n");
+	::printf("  --upscaler <value>                   The same; without --trinity DLSS makes the\n"
+	         "                                       picture in place of the upscaler of an Unreal\n"
+	         "                                       Engine 5 title (Saros).\n");
+	::printf("  --dlss-folder <folder>               DLSS model folder (nvngx_dlss.dll). Default:\n"
+	         "                                       NVIDIA's Streamline runtime, where it is found\n"
+	         "                                       for frame generation.\n");
 	::printf("  --dlss-preset <A-O>                  DLSS preset. Default: the model's own.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows).\n");
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
@@ -350,7 +357,12 @@ static void PrintUsage() {
 	    "  --unreal-render-scale <percent>      Unreal Engine titles: the size the 3D is rendered\n"
 	    "                                       at, in percent of the title's own (its screen\n"
 	    "                                       percentage and dynamic resolution bounds); the\n"
-	    "                                       title's upscaler still makes the output's picture.\n");
+	    "                                       title's upscaler still makes the output's picture.\n"
+	    "  --upscaler-render-percent <number>   With --upscaler DLSS in place of an Unreal Engine\n"
+	    "                                       title's upscaler: the 3D at this one size, in\n"
+	    "                                       percent of the output's (no dynamic resolution).\n"
+	    "                                       DLSS's modes: 33.3333 (ultra performance), 50, 58,\n"
+	    "                                       66.6667 (quality). Not applied when DLSS is absent.\n");
 	::printf("  --serialize-dispatches               Order every guest compute dispatch after the\n"
 	         "                                       previous one, also where the guest sends no\n"
 	         "                                       flush between them.\n");
@@ -740,9 +752,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				::printf("invalid in-place readbacks: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--pssr-upscaler") {
+		} else if (arg == "--pssr-upscaler" || arg == "--upscaler") {
 			if (!ParseEnum(value, options.config.pssr_upscaler)) {
-				::printf("invalid PSSR upscaler: %s\n", value.c_str());
+				::printf("invalid upscaler: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--dlss-folder") {
@@ -818,6 +830,19 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 					    std::string(name) + "=x" +
 					    std::to_string(static_cast<double>(percent) / 100.0));
 				}
+			}
+		} else if (arg == "--upscaler-render-percent") {
+			char*        end     = nullptr;
+			const double percent = std::strtod(value.c_str(), &end);
+			if (end == value.c_str() || *end != '\0' || !(percent >= 10.0 && percent <= 100.0)) {
+				::printf("invalid render percent (10-100): %s\n", value.c_str());
+				return false;
+			}
+			// (Set only while the upscaler makes the picture: kernel/unrealCvars.h.)
+			for (const char* name: {"r.DynamicRes.MinScreenPercentage",
+			                        "r.DynamicRes.MaxScreenPercentage", "r.ScreenPercentage"}) {
+				options.config.unreal_cvars.push_back(std::string("upscaler?") + name + "=" +
+				                                      value);
 			}
 		} else if (arg == "--command-buffer-dump-folder") {
 			options.config.command_buffer_dump_folder = Common::PathFromUtf8(value);
@@ -911,7 +936,38 @@ static void UsePrivateDriverDiskCache() {
     }
 }
 
+// With frame generation, leave out other programs' implicit Vulkan layers (Steam, Epic, RTSS,
+// OBS) by default so they do not sit between NVIDIA Streamline and the driver. KYTY_VULKAN_LAYERS=1
+// keeps them; =0 leaves them out without frame generation too.
+static void LeaveOutForeignVulkanLayers() {
+    const wchar_t* choice           = _wgetenv(L"KYTY_VULKAN_LAYERS");
+    const wchar_t* frame_generation = _wgetenv(L"KYTY_FRAMEGEN");
+    const bool     chosen           = choice != nullptr && choice[0] != L'\0';
+    const bool     leave_out =
+        chosen ? _wtoi(choice) == 0 : frame_generation != nullptr && _wtoi(frame_generation) > 0;
+    const auto given = [](const wchar_t* name) {
+        const wchar_t* value = _wgetenv(name);
+        return value != nullptr && value[0] != L'\0';
+    };
+    if (!leave_out || given(L"VK_LOADER_LAYERS_DISABLE") || given(L"VK_LOADER_LAYERS_ALLOW")) {
+        return;
+    }
+    (void)_wputenv_s(L"VK_LOADER_LAYERS_DISABLE", L"~implicit~");
+    (void)_wputenv_s(L"VK_LOADER_LAYERS_ALLOW", L"VK_LAYER_NV_*,VK_LAYER_AMD_*,VK_LAYER_INTEL_*");
+    (void)_wputenv_s(L"KYTY_VULKAN_LAYERS_LEFT_OUT", L"1");
+}
+
 int wmain(int argc, wchar_t* argv[]) {
+    Common::RegisterQuickExit();
+    LeaveOutForeignVulkanLayers();
+    // Before options are read: reserve driver address space below 1 TB for DLSS / Streamline.
+    bool dlss = false;
+    for (int index = 1; index + 1 < argc; index++) {
+        dlss = dlss || ((wcscmp(argv[index], L"--upscaler") == 0 ||
+                         wcscmp(argv[index], L"--pssr-upscaler") == 0) &&
+                        _wcsicmp(argv[index + 1], L"DLSS") == 0);
+    }
+    Libs::Graphics::FrameGen::HoldDriverAddressSpace(dlss);
     UsePrivateDriverDiskCache();
     std::vector<std::string> utf8_args;
     utf8_args.reserve(static_cast<size_t>(argc));
